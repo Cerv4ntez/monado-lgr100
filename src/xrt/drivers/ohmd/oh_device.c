@@ -671,6 +671,30 @@ get_info(ohmd_device *dev, const char *prod)
 		// clang-format on
 	}
 
+	if (strcmp(prod, "LGR100") == 0) {
+		/*
+		 * The LG R100 has two 960x720 panels mounted sideways: each eye
+		 * gets a 720x960 half of the framebuffer, which the eye sees as
+		 * 960x720 (rotate_lenses_inwards swaps the pixel sizes). The FOV
+		 * must be computed for that rotated view as well, otherwise the
+		 * image is stretched by (4/3)^2. OpenHMD reports screen sizes for
+		 * the framebuffer, a vertical FOV and the per-eye aspect ratio.
+		 */
+		float ratio = 1.0f;
+		ohmd_device_getf(dev, OHMD_LEFT_EYE_ASPECT_RATIO, &ratio);
+
+		for (int i = 0; i < 2; i++) {
+			double w = info.display.h_meters;
+			double h = info.display.w_meters / 2.0;
+			info.views[i].display.w_meters = w;
+			info.views[i].display.h_meters = h;
+			info.views[i].lens_center_x_meters = w / 2.0;
+			info.views[i].lens_center_y_meters = h / 2.0;
+			info.views[i].fov = 2.0f * atanf(tanf(info.views[i].fov / 2.0f) * ratio);
+		}
+		info.pano_warp_scale = info.views[0].lens_center_x_meters;
+	}
+
 	return info;
 }
 
