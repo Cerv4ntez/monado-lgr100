@@ -40,6 +40,7 @@
 DEBUG_GET_ONCE_BOOL_OPTION(ohmd_finite_diff, "OHMD_ALLOW_FINITE_DIFF", true)
 DEBUG_GET_ONCE_LOG_OPTION(ohmd_log, "OHMD_LOG", U_LOGGING_WARN)
 DEBUG_GET_ONCE_BOOL_OPTION(ohmd_external, "OHMD_EXTERNAL_DRIVER", false)
+DEBUG_GET_ONCE_FLOAT_OPTION(lgr100_image_inset, "LGR100_IMAGE_INSET_MM", 1.3f)
 
 // Define this if you have the appropriately hacked-up OpenHMD version.
 #undef OHMD_HAVE_ANG_VEL
@@ -814,9 +815,15 @@ compute_distortion_cardboard(struct xrt_device *xdev, uint32_t view, float u, fl
  * distortion k1 = 0.34, k2 = 0.55, lens FOV limits 42/42/32/32 degrees.
  *
  * Each eye sees a 38.2 x 28.65 mm panel (sideways-mounted 960x720 panel, the
- * view is already rotated by rotate_lenses_inwards) with the lens assumed to
- * be centred on it, so the model is symmetric and the FOV is limited by the
- * panel edges: tan(angle) = s * (1 + k1 s^2 + k2 s^4) at the edge.
+ * view is already rotated by rotate_lenses_inwards). With the lens model
+ * centred on the panel, the two eyes' pictures need to move towards the nose
+ * to fuse at infinity: measured on the headset with xr_array_test's measure
+ * mode, -40 px at 1344 px for 2 x 33.1 degrees, i.e. tan 0.039 -> 2.2 degrees
+ * per eye -> 1.3 mm on the panel at 34 mm. LGR100_IMAGE_INSET_MM (default
+ * 1.3) moves each eye's picture that far towards the nose by moving the lens
+ * centre of the model the other way. The FOV is limited by the panel edges,
+ * tan(angle) = s * (1 + k1 s^2 + k2 s^4) at the edge, so it is no longer
+ * symmetric.
  */
 static void
 setup_lgr100_cardboard(struct oh_device *ohd, double w_meters, double h_meters)
@@ -829,13 +836,19 @@ setup_lgr100_cardboard(struct oh_device *ohd, double w_meters, double h_meters)
 
 	float sx = (float)(w_meters / 2.0) / screen_to_lens;
 	float sy = (float)(h_meters / 2.0) / screen_to_lens;
-	float tx = sx * (1.0f + k1 * sx * sx + k2 * sx * sx * sx * sx);
-	float ty = sy * (1.0f + k1 * sy * sy + k2 * sy * sy * sy * sy);
-	tx = fminf(tx, tanf(max_half_fov_h));
-	ty = fminf(ty, tanf(max_half_fov_v));
+	float inset = debug_get_float_option_lgr100_image_inset() / 1000.0f / screen_to_lens;
+#define LGR100_DISTORT(s) ((s) * (1.0f + k1 * (s) * (s) + k2 * (s) * (s) * (s) * (s)))
+	// View 0 (left eye): lens centre moved left by inset, so the picture
+	// moves right, towards the nose; view 1 mirrored.
+	float t_near = fminf(LGR100_DISTORT(sx - inset), tanf(max_half_fov_h)); // edge the lens moved towards
+	float t_far = fminf(LGR100_DISTORT(sx + inset), tanf(max_half_fov_h));
+	float ty = fminf(LGR100_DISTORT(sy), tanf(max_half_fov_v));
+#undef LGR100_DISTORT
 
 	for (int view = 0; view < 2; view++) {
 		struct u_cardboard_distortion_values *values = &ohd->distortion.cardboard[view];
+		float t_left = view == 0 ? t_near : t_far;
+		float t_right = view == 0 ? t_far : t_near;
 		values->distortion_k[0] = k1;
 		values->distortion_k[1] = k2;
 		values->distortion_k[2] = 0.0f;
@@ -843,20 +856,21 @@ setup_lgr100_cardboard(struct oh_device *ohd, double w_meters, double h_meters)
 		values->distortion_k[4] = 0.0f;
 		values->screen.size.x = 2.0f * sx;
 		values->screen.size.y = 2.0f * sy;
-		values->screen.offset.x = sx;
+		values->screen.offset.x = view == 0 ? sx - inset : sx + inset;
 		values->screen.offset.y = sy;
-		values->texture.size.x = 2.0f * tx;
+		values->texture.size.x = t_left + t_right;
 		values->texture.size.y = 2.0f * ty;
-		values->texture.offset.x = tx;
+		values->texture.offset.x = t_left;
 		values->texture.offset.y = ty;
 
-		ohd->base.hmd->distortion.fov[view].angle_left = -atanf(tx);
-		ohd->base.hmd->distortion.fov[view].angle_right = atanf(tx);
+		ohd->base.hmd->distortion.fov[view].angle_left = -atanf(t_left);
+		ohd->base.hmd->distortion.fov[view].angle_right = atanf(t_right);
 		ohd->base.hmd->distortion.fov[view].angle_up = atanf(ty);
 		ohd->base.hmd->distortion.fov[view].angle_down = -atanf(ty);
 	}
 
-	OHMD_DEBUG(ohd, "LGR100 cardboard distortion: half-FOV %.2f x %.2f deg", atanf(tx) * 180.0 / M_PI,
+	OHMD_DEBUG(ohd, "LGR100 cardboard distortion: image inset %.2f mm, half-FOV %.2f / %.2f x %.2f deg",
+	           inset * screen_to_lens * 1000.0f, atanf(t_near) * 180.0 / M_PI, atanf(t_far) * 180.0 / M_PI,
 	           atanf(ty) * 180.0 / M_PI);
 
 	ohd->base.compute_distortion = compute_distortion_cardboard;
