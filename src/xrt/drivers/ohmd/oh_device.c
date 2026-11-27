@@ -171,6 +171,17 @@ struct oh_device
 	bool make_trigger_digital;
 
 	float last_control_state[256];
+
+	/*!
+	 * LGR100: the key on the headset (OpenHMD control 0) makes the current
+	 * heading "forward". The offset is applied to the reported pose only,
+	 * angular velocity is still estimated from the raw orientation so the
+	 * jump isn't mistaken for a head turn.
+	 */
+	bool recenter_on_key;
+	bool key_was_down;
+	struct xrt_quat yaw_offset;
+	struct xrt_quat last_raw_quat;
 };
 
 static inline struct oh_device *
@@ -399,6 +410,31 @@ oh_device_get_tracked_pose(struct xrt_device *xdev,
 	//! @todo adjust for latency here
 	ohmd_device_getf(ohd->dev, OHMD_ROTATION_QUAT, &quat.x);
 	ohmd_device_getf(ohd->dev, OHMD_POSITION_VECTOR, &pos.x);
+
+	bool recentered = false;
+	if (ohd->recenter_on_key) {
+		float controls[256] = {0};
+		ohmd_device_getf(ohd->dev, OHMD_CONTROLS_STATE, controls);
+		bool down = controls[0] > 0.5f;
+		if (down && !ohd->key_was_down) {
+			// Heading: where the view direction (-Z) points in the horizontal plane.
+			struct xrt_vec3 fwd = {0.0f, 0.0f, -1.0f}, f;
+			math_quat_rotate_vec3(&quat, &fwd, &f);
+			if (sqrtf(f.x * f.x + f.z * f.z) > 1e-3f) {
+				// A yaw of theta about +Y turns -Z into (-sin theta, 0, -cos theta).
+				float theta = atan2f(-f.x, -f.z);
+				struct xrt_vec3 up = {0.0f, 1.0f, 0.0f};
+				math_quat_from_angle_vector(-theta, &up, &ohd->yaw_offset);
+				recentered = true;
+				OHMD_INFO(ohd, "Recentered view (headset key), heading was %.1f deg",
+				          theta * 180.0 / M_PI);
+			} else {
+				OHMD_WARN(ohd, "Recenter ignored: looking straight up or down");
+			}
+		}
+		ohd->key_was_down = down;
+	}
+
 	out_relation->pose.orientation = quat;
 	out_relation->pose.position = pos;
 	//! @todo assuming that orientation is actually currently tracked
@@ -425,8 +461,9 @@ oh_device_get_tracked_pose(struct xrt_device *xdev,
 		}
 	}
 #endif
-	struct xrt_quat old_quat = ohd->last_relation.pose.orientation;
-	if (0 == memcmp(&quat, &old_quat, sizeof(quat))) {
+	// Raw (un-offset) orientation of the last report, for the finite difference.
+	struct xrt_quat old_quat = ohd->last_raw_quat;
+	if (!recentered && 0 == memcmp(&quat, &old_quat, sizeof(quat))) {
 		// Looks like the exact same as last time, let's pretend we got
 		// no new report.
 		/*! @todo this is a hack - should really get a timestamp on the
@@ -472,9 +509,20 @@ oh_device_get_tracked_pose(struct xrt_device *xdev,
 		           quat.w);
 	}
 
+	// Apply the heading offset to what we report (world-frame quantities).
+	if (ohd->recenter_on_key) {
+		struct xrt_quat raw = out_relation->pose.orientation;
+		math_quat_rotate(&ohd->yaw_offset, &raw, &out_relation->pose.orientation);
+		if ((out_relation->relation_flags & XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT) != 0) {
+			struct xrt_vec3 w = out_relation->angular_velocity;
+			math_quat_rotate_vec3(&ohd->yaw_offset, &w, &out_relation->angular_velocity);
+		}
+	}
+
 	// Update state within driver
 	ohd->last_update = (int64_t)now;
 	ohd->last_relation = *out_relation;
+	ohd->last_raw_quat = quat;
 
 	return XRT_SUCCESS;
 }
@@ -945,7 +993,9 @@ create_hmd(ohmd_context *ctx, int device_idx, int device_flags)
 
 	if (strcmp(prod, "LGR100") == 0) {
 		setup_lgr100_cardboard(ohd, info.views[0].display.w_meters, info.views[0].display.h_meters);
+		ohd->recenter_on_key = true;
 	}
+	ohd->yaw_offset = (struct xrt_quat)XRT_QUAT_IDENTITY;
 
 	// Which blend modes does the device support.
 
