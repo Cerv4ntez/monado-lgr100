@@ -46,6 +46,10 @@
 #include <assert.h>
 #include <limits.h>
 
+#ifdef XRT_OS_LINUX
+#include <signal.h>
+#endif
+
 #if defined(XRT_OS_WINDOWS)
 #include <timeapi.h>
 #endif
@@ -536,11 +540,63 @@ error:
 	return xret;
 }
 
+#ifdef XRT_OS_LINUX
+/*
+ * SIGTERM/SIGINT shut the service down cleanly (systemctl stop, Ctrl+C), so
+ * the compositor gets torn down properly; e.g. a DRM lease is given back to
+ * the Wayland compositor before its fd is closed. Some libraries loaded into
+ * the service install their own handlers for these signals that never stop
+ * us, so ours is (re)installed from the main loop, after everything is up.
+ */
+static volatile sig_atomic_t shutdown_signal_received = 0;
+
+static void
+shutdown_signal_handler(int sig)
+{
+	shutdown_signal_received = sig;
+}
+
+static void
+ensure_shutdown_signal_handlers(struct ipc_server *s)
+{
+	const int sigs[] = {SIGTERM, SIGINT};
+	for (size_t i = 0; i < ARRAY_SIZE(sigs); i++) {
+		struct sigaction cur = {0};
+		if (sigaction(sigs[i], NULL, &cur) == 0 && cur.sa_handler == shutdown_signal_handler) {
+			continue;
+		}
+
+		if (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN) {
+			IPC_INFO(s, "Replacing another handler for signal %d with ours (clean shutdown)", sigs[i]);
+		}
+
+		struct sigaction sa = {0};
+		sa.sa_handler = shutdown_signal_handler;
+		sigemptyset(&sa.sa_mask);
+		sa.sa_flags = SA_RESTART;
+		sigaction(sigs[i], &sa, NULL);
+	}
+}
+#endif
+
 static int
 main_loop(struct ipc_server *s)
 {
 	while (s->running) {
+#ifdef XRT_OS_LINUX
+		// Cheap enough at 20 Hz, catches libraries installing handlers late.
+		ensure_shutdown_signal_handlers(s);
+#endif
+
 		os_nanosleep(U_TIME_1S_IN_NS / 20);
+
+#ifdef XRT_OS_LINUX
+		if (shutdown_signal_received != 0) {
+			IPC_INFO(s, "Got signal %d, shutting down", (int)shutdown_signal_received);
+			ipc_server_handle_shutdown_signal(s);
+			break;
+		}
+#endif
 
 		// Check polling.
 		ipc_server_mainloop_poll(s, &s->ml);
