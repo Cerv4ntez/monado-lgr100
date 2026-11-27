@@ -176,6 +176,13 @@ struct xrt_hmd_parts
 
 		//! distortion is subject to the field of view
 		struct xrt_fov fov[XRT_MAX_VIEWS];
+
+		/*!
+		 * Bumped by the driver when compute_distortion or the fov
+		 * changed at runtime; the compositor then rebuilds its
+		 * distortion images.
+		 */
+		uint32_t generation;
 	} distortion;
 };
 

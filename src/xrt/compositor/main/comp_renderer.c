@@ -107,6 +107,9 @@ struct comp_renderer
 	struct comp_compositor *c;
 	struct comp_settings *settings;
 
+	//! xdev->hmd->distortion.generation the distortion images were made from.
+	uint32_t distortion_generation;
+
 	struct comp_mirror_to_debug_gui mirror_to_debug_gui;
 
 	//! @}
@@ -578,6 +581,7 @@ renderer_init(struct comp_renderer *r, struct comp_compositor *c, VkExtent2D scr
 
 	r->c = c;
 	r->settings = &c->settings;
+	r->distortion_generation = c->xdev->hmd->distortion.generation;
 
 	r->acquired_buffer = -1;
 	r->fenced_buffer = -1;
@@ -1099,6 +1103,17 @@ comp_renderer_draw(struct comp_renderer *r)
 	    do_timewarp,      //
 	    fast_path,        //
 	    &c->scratch);     //
+
+	// The driver changed its distortion at runtime: rebuild the images.
+	if (c->xdev->hmd->distortion.generation != r->distortion_generation) {
+		r->distortion_generation = c->xdev->hmd->distortion.generation;
+		bool pre_rotate = c->nr.distortion.pre_rotated;
+		renderer_wait_queue_idle(r);
+		render_distortion_images_fini(&c->nr);
+		if (!render_distortion_images_ensure(&c->nr, &c->base.vk, c->xdev, pre_rotate)) {
+			COMP_ERROR(c, "Failed to rebuild the distortion images");
+		}
+	}
 
 	bool use_compute = r->settings->use_compute;
 	struct render_gfx render_g = {0};

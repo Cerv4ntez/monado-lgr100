@@ -12,6 +12,7 @@
 #include "xrt/xrt_prober.h"
 
 #include "os/os_time.h"
+#include "os/os_threading.h"
 
 #include "math/m_mathinclude.h"
 #include "math/m_api.h"
@@ -33,6 +34,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <errno.h>
+#include <sys/stat.h>
 
 
 // Should we permit finite differencing to compute angular velocities when not
@@ -41,6 +44,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(ohmd_finite_diff, "OHMD_ALLOW_FINITE_DIFF", true)
 DEBUG_GET_ONCE_LOG_OPTION(ohmd_log, "OHMD_LOG", U_LOGGING_WARN)
 DEBUG_GET_ONCE_BOOL_OPTION(ohmd_external, "OHMD_EXTERNAL_DRIVER", false)
 DEBUG_GET_ONCE_FLOAT_OPTION(lgr100_image_inset, "LGR100_IMAGE_INSET_MM", 1.3f)
+
+DEBUG_GET_ONCE_OPTION(lgr100_tuning_file, "LGR100_TUNING_FILE", NULL)
 
 // Define this if you have the appropriately hacked-up OpenHMD version.
 #undef OHMD_HAVE_ANG_VEL
@@ -183,6 +188,37 @@ struct oh_device
 	bool key_was_down;
 	struct xrt_quat yaw_offset;
 	struct xrt_quat last_raw_quat;
+
+	/*!
+	 * LGR100: lens model and picture alignment, from the tuning file
+	 * (LGR100_TUNING_FILE, default ~/.config/lgr100/tuning.conf), which
+	 * is re-read whenever it changes so it can be tuned live.
+	 */
+	struct
+	{
+		bool enabled;
+		struct os_mutex mutex;
+		char path[1024];
+		int64_t next_check_ns;
+		struct stat st; //!< of the file last loaded, st_ino 0 if none
+		double w_meters, h_meters;
+		float roll[2];  //!< radians, per view, guarded by mutex
+		float ipd_m;
+	} lgr100;
+};
+
+/*!
+ * LGR100 tuning parameters. x moves an eye's picture towards the nose, y up,
+ * roll turns it (radians in the struct, degrees in the file).
+ */
+struct lgr100_tuning
+{
+	float x_mm[2];
+	float y_mm[2];
+	float roll_deg[2];
+	float k1, k2;
+	float lens_distance_mm;
+	float ipd_mm;
 };
 
 static inline struct oh_device *
@@ -192,6 +228,9 @@ oh_device(struct xrt_device *xdev)
 }
 
 static void
+lgr100_poll_tuning(struct oh_device *ohd, bool force);
+
+static void
 oh_device_destroy(struct xrt_device *xdev)
 {
 	struct oh_device *ohd = oh_device(xdev);
@@ -199,6 +238,11 @@ oh_device_destroy(struct xrt_device *xdev)
 	if (ohd->dev != NULL) {
 		ohmd_close_device(ohd->dev);
 		ohd->dev = NULL;
+	}
+
+	if (ohd->lgr100.enabled) {
+		os_mutex_destroy(&ohd->lgr100.mutex);
+		ohd->lgr100.enabled = false;
 	}
 
 	bool all_null = true;
@@ -407,6 +451,10 @@ oh_device_get_tracked_pose(struct xrt_device *xdev,
 
 	ohmd_ctx_update(ohd->ctx);
 	uint64_t now = os_monotonic_get_ns();
+
+	if (ohd->lgr100.enabled && name == XRT_INPUT_GENERIC_HEAD_POSE) {
+		lgr100_poll_tuning(ohd, false);
+	}
 
 	//! @todo adjust for latency here
 	ohmd_device_getf(ohd->dev, OHMD_ROTATION_QUAT, &quat.x);
@@ -801,11 +849,32 @@ compute_distortion_openhmd(struct xrt_device *xdev, uint32_t view, float u, floa
 	return XRT_SUCCESS;
 }
 
+/*!
+ * Cardboard model with a roll per eye: the panel point is turned about the
+ * lens centre before the lens model, which turns the picture.
+ */
 static xrt_result_t
-compute_distortion_cardboard(struct xrt_device *xdev, uint32_t view, float u, float v, struct xrt_uv_triplet *result)
+compute_distortion_lgr100(struct xrt_device *xdev, uint32_t view, float u, float v, struct xrt_uv_triplet *result)
 {
 	struct oh_device *ohd = oh_device(xdev);
-	u_compute_distortion_cardboard(&ohd->distortion.cardboard[view], u, v, result);
+	if (view > 1) {
+		view = 1;
+	}
+
+	os_mutex_lock(&ohd->lgr100.mutex);
+	struct u_cardboard_distortion_values values = ohd->distortion.cardboard[view];
+	float roll = ohd->lgr100.roll[view];
+	os_mutex_unlock(&ohd->lgr100.mutex);
+
+	// Panel point relative to the lens centre, turned, back to [0, 1].
+	float px = u * values.screen.size.x - values.screen.offset.x;
+	float py = v * values.screen.size.y - values.screen.offset.y;
+	float c = cosf(roll);
+	float s = sinf(roll);
+	float rx = c * px - s * py;
+	float ry = s * px + c * py;
+	u_compute_distortion_cardboard(&values, (rx + values.screen.offset.x) / values.screen.size.x,
+	                               (ry + values.screen.offset.y) / values.screen.size.y, result);
 	return XRT_SUCCESS;
 }
 
@@ -825,30 +894,117 @@ compute_distortion_cardboard(struct xrt_device *xdev, uint32_t view, float u, fl
  * tan(angle) = s * (1 + k1 s^2 + k2 s^4) at the edge, so it is no longer
  * symmetric.
  */
-static void
-setup_lgr100_cardboard(struct oh_device *ohd, double w_meters, double h_meters)
+static xrt_result_t
+get_view_poses_lgr100(struct xrt_device *xdev,
+                      const struct xrt_vec3 *default_eye_relation,
+                      int64_t at_timestamp_ns,
+                      enum xrt_view_type view_type,
+                      uint32_t view_count,
+                      struct xrt_space_relation *out_head_relation,
+                      struct xrt_fov *out_fovs,
+                      struct xrt_pose *out_poses)
 {
-	const float k1 = 0.34f;
-	const float k2 = 0.55f;
-	const float screen_to_lens = 0.034f;
-	const float max_half_fov_h = 42.0f * (float)M_PI / 180.0f;
-	const float max_half_fov_v = 32.0f * (float)M_PI / 180.0f;
+	struct oh_device *ohd = oh_device(xdev);
+	lgr100_poll_tuning(ohd, false);
 
-	float sx = (float)(w_meters / 2.0) / screen_to_lens;
-	float sy = (float)(h_meters / 2.0) / screen_to_lens;
-	float inset = debug_get_float_option_lgr100_image_inset() / 1000.0f / screen_to_lens;
+	os_mutex_lock(&ohd->lgr100.mutex);
+	struct xrt_vec3 eye_relation = {ohd->lgr100.ipd_m, 0.0f, 0.0f};
+	xrt_result_t xret = u_device_get_view_poses(xdev, &eye_relation, at_timestamp_ns, view_type, view_count,
+	                                            out_head_relation, out_fovs, out_poses);
+	os_mutex_unlock(&ohd->lgr100.mutex);
+	return xret;
+}
+
+static void
+lgr100_default_tuning(struct lgr100_tuning *t)
+{
+	float inset = debug_get_float_option_lgr100_image_inset();
+	*t = (struct lgr100_tuning){
+	    .x_mm = {inset, inset},
+	    .k1 = 0.34f,
+	    .k2 = 0.55f,
+	    .lens_distance_mm = 34.0f,
+	    .ipd_mm = 63.0f,
+	};
+}
+
+static float
+clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+//! Parse "key = value" lines; unknown keys and bad lines are ignored.
+static void
+lgr100_parse_tuning(FILE *f, struct lgr100_tuning *t)
+{
+	char line[256];
+	while (fgets(line, sizeof(line), f) != NULL) {
+		char key[64];
+		float val;
+		if (line[0] == '#' || sscanf(line, " %63[a-z0-9_] = %f", key, &val) != 2) {
+			continue;
+		}
+		// clang-format off
+		if (strcmp(key, "left_x_mm") == 0) t->x_mm[0] = clampf(val, -6.0f, 6.0f);
+		else if (strcmp(key, "right_x_mm") == 0) t->x_mm[1] = clampf(val, -6.0f, 6.0f);
+		else if (strcmp(key, "left_y_mm") == 0) t->y_mm[0] = clampf(val, -6.0f, 6.0f);
+		else if (strcmp(key, "right_y_mm") == 0) t->y_mm[1] = clampf(val, -6.0f, 6.0f);
+		else if (strcmp(key, "left_roll_deg") == 0) t->roll_deg[0] = clampf(val, -10.0f, 10.0f);
+		else if (strcmp(key, "right_roll_deg") == 0) t->roll_deg[1] = clampf(val, -10.0f, 10.0f);
+		else if (strcmp(key, "k1") == 0) t->k1 = clampf(val, -0.5f, 2.0f);
+		else if (strcmp(key, "k2") == 0) t->k2 = clampf(val, -0.5f, 2.0f);
+		else if (strcmp(key, "lens_distance_mm") == 0) t->lens_distance_mm = clampf(val, 20.0f, 50.0f);
+		else if (strcmp(key, "ipd_mm") == 0) t->ipd_mm = clampf(val, 45.0f, 80.0f);
+		// clang-format on
+	}
+}
+
+/*!
+ * LG R100 lens model, from LG's own viewer profile (assets/current_device_params
+ * in the LG 360 VR Manager app, Google Cardboard format): screen to lens 34 mm,
+ * distortion k1 = 0.34, k2 = 0.55, lens FOV limits 42/42/32/32 degrees.
+ *
+ * Each eye sees a 38.2 x 28.65 mm panel (sideways-mounted 960x720 panel, the
+ * view is already rotated by rotate_lenses_inwards). With the lens model
+ * centred on the panel, the two eyes' pictures needed to move towards the
+ * nose to fuse at infinity: measured on the headset with xr_array_test's
+ * measure mode, -40 px at 1344 px for 2 x 33.1 degrees, i.e. tan 0.039 ->
+ * 2.2 degrees per eye -> 1.3 mm on the panel at 34 mm (the default x, also
+ * LGR100_IMAGE_INSET_MM). Each eye's picture is moved by moving the lens
+ * centre of the model the other way. The FOV is limited by the panel edges,
+ * tan(angle) = s * (1 + k1 s^2 + k2 s^4) at the edge, so it is asymmetric.
+ *
+ * All of this can be tuned per eye in the tuning file; see lgr100_parse_tuning.
+ */
+static void
+lgr100_apply_tuning(struct oh_device *ohd, const struct lgr100_tuning *t)
+{
+	const float k1 = t->k1;
+	const float k2 = t->k2;
+	const float screen_to_lens = t->lens_distance_mm / 1000.0f;
+	const float max_t_h = tanf(42.0f * (float)M_PI / 180.0f);
+	const float max_t_v = tanf(32.0f * (float)M_PI / 180.0f);
+
+	float sx = (float)(ohd->lgr100.w_meters / 2.0) / screen_to_lens;
+	float sy = (float)(ohd->lgr100.h_meters / 2.0) / screen_to_lens;
 #define LGR100_DISTORT(s) ((s) * (1.0f + k1 * (s) * (s) + k2 * (s) * (s) * (s) * (s)))
-	// View 0 (left eye): lens centre moved left by inset, so the picture
-	// moves right, towards the nose; view 1 mirrored.
-	float t_near = fminf(LGR100_DISTORT(sx - inset), tanf(max_half_fov_h)); // edge the lens moved towards
-	float t_far = fminf(LGR100_DISTORT(sx + inset), tanf(max_half_fov_h));
-	float ty = fminf(LGR100_DISTORT(sy), tanf(max_half_fov_v));
-#undef LGR100_DISTORT
 
+	os_mutex_lock(&ohd->lgr100.mutex);
 	for (int view = 0; view < 2; view++) {
+		// View 0 (left eye): lens centre moved left by x, so the picture
+		// moves towards the nose; view 1 mirrored. Screen v runs down.
+		float x = t->x_mm[view] / 1000.0f / screen_to_lens;
+		float y = t->y_mm[view] / 1000.0f / screen_to_lens;
+		float cx = view == 0 ? sx - x : sx + x;
+		float cy = sy - y;
+
+		float t_left = fminf(LGR100_DISTORT(cx), max_t_h);
+		float t_right = fminf(LGR100_DISTORT(2.0f * sx - cx), max_t_h);
+		float t_up = fminf(LGR100_DISTORT(cy), max_t_v);
+		float t_down = fminf(LGR100_DISTORT(2.0f * sy - cy), max_t_v);
+
 		struct u_cardboard_distortion_values *values = &ohd->distortion.cardboard[view];
-		float t_left = view == 0 ? t_near : t_far;
-		float t_right = view == 0 ? t_far : t_near;
 		values->distortion_k[0] = k1;
 		values->distortion_k[1] = k2;
 		values->distortion_k[2] = 0.0f;
@@ -856,24 +1012,91 @@ setup_lgr100_cardboard(struct oh_device *ohd, double w_meters, double h_meters)
 		values->distortion_k[4] = 0.0f;
 		values->screen.size.x = 2.0f * sx;
 		values->screen.size.y = 2.0f * sy;
-		values->screen.offset.x = view == 0 ? sx - inset : sx + inset;
-		values->screen.offset.y = sy;
+		values->screen.offset.x = cx;
+		values->screen.offset.y = cy;
 		values->texture.size.x = t_left + t_right;
-		values->texture.size.y = 2.0f * ty;
+		values->texture.size.y = t_up + t_down;
 		values->texture.offset.x = t_left;
-		values->texture.offset.y = ty;
+		values->texture.offset.y = t_up;
+		ohd->lgr100.roll[view] = t->roll_deg[view] * (float)M_PI / 180.0f;
 
 		ohd->base.hmd->distortion.fov[view].angle_left = -atanf(t_left);
 		ohd->base.hmd->distortion.fov[view].angle_right = atanf(t_right);
-		ohd->base.hmd->distortion.fov[view].angle_up = atanf(ty);
-		ohd->base.hmd->distortion.fov[view].angle_down = -atanf(ty);
+		ohd->base.hmd->distortion.fov[view].angle_up = atanf(t_up);
+		ohd->base.hmd->distortion.fov[view].angle_down = -atanf(t_down);
+	}
+	ohd->lgr100.ipd_m = t->ipd_mm / 1000.0f;
+	ohd->base.hmd->distortion.generation++;
+	os_mutex_unlock(&ohd->lgr100.mutex);
+#undef LGR100_DISTORT
+
+	OHMD_INFO(ohd,
+	          "LGR100 tuning: x %.2f/%.2f mm, y %.2f/%.2f mm, roll %.2f/%.2f deg, k1 %.3f, k2 %.3f, "
+	          "lens %.1f mm, ipd %.1f mm",
+	          t->x_mm[0], t->x_mm[1], t->y_mm[0], t->y_mm[1], t->roll_deg[0], t->roll_deg[1], k1, k2,
+	          t->lens_distance_mm, t->ipd_mm);
+}
+
+//! Re-read the tuning file if it changed (checked at most 5 times a second).
+static void
+lgr100_poll_tuning(struct oh_device *ohd, bool force)
+{
+	int64_t now = os_monotonic_get_ns();
+	if (!force && now < ohd->lgr100.next_check_ns) {
+		return;
+	}
+	ohd->lgr100.next_check_ns = now + 200 * U_TIME_1MS_IN_NS;
+
+	struct stat st = {0};
+	bool exists = stat(ohd->lgr100.path, &st) == 0;
+	struct stat *old = &ohd->lgr100.st;
+	bool changed = force || (exists ? (st.st_ino != old->st_ino || st.st_size != old->st_size ||
+	                                   st.st_mtim.tv_sec != old->st_mtim.tv_sec ||
+	                                   st.st_mtim.tv_nsec != old->st_mtim.tv_nsec)
+	                                : old->st_ino != 0);
+	if (!changed) {
+		return;
 	}
 
-	OHMD_DEBUG(ohd, "LGR100 cardboard distortion: image inset %.2f mm, half-FOV %.2f / %.2f x %.2f deg",
-	           inset * screen_to_lens * 1000.0f, atanf(t_near) * 180.0 / M_PI, atanf(t_far) * 180.0 / M_PI,
-	           atanf(ty) * 180.0 / M_PI);
+	struct lgr100_tuning t;
+	lgr100_default_tuning(&t);
+	if (exists) {
+		FILE *f = fopen(ohd->lgr100.path, "r");
+		if (f == NULL) {
+			return; // try again next time
+		}
+		lgr100_parse_tuning(f, &t);
+		fclose(f);
+		*old = st;
+	} else {
+		*old = (struct stat){0};
+	}
+	lgr100_apply_tuning(ohd, &t);
+}
 
-	ohd->base.compute_distortion = compute_distortion_cardboard;
+static void
+setup_lgr100(struct oh_device *ohd, double w_meters, double h_meters)
+{
+	ohd->lgr100.enabled = true;
+	os_mutex_init(&ohd->lgr100.mutex);
+	ohd->lgr100.w_meters = w_meters;
+	ohd->lgr100.h_meters = h_meters;
+
+	const char *file = debug_get_option_lgr100_tuning_file();
+	const char *xdg = getenv("XDG_CONFIG_HOME");
+	const char *home = getenv("HOME");
+	if (file != NULL) {
+		snprintf(ohd->lgr100.path, sizeof(ohd->lgr100.path), "%s", file);
+	} else if (xdg != NULL && xdg[0] == '/') {
+		snprintf(ohd->lgr100.path, sizeof(ohd->lgr100.path), "%s/lgr100/tuning.conf", xdg);
+	} else if (home != NULL) {
+		snprintf(ohd->lgr100.path, sizeof(ohd->lgr100.path), "%s/.config/lgr100/tuning.conf", home);
+	}
+	OHMD_INFO(ohd, "LGR100 tuning file: %s", ohd->lgr100.path);
+
+	lgr100_poll_tuning(ohd, true);
+	ohd->base.compute_distortion = compute_distortion_lgr100;
+	ohd->base.get_view_poses = get_view_poses_lgr100;
 }
 
 static xrt_result_t
@@ -1006,7 +1229,7 @@ create_hmd(ohmd_context *ctx, int device_idx, int device_flags)
 	ohd->base.compute_distortion = compute_distortion_openhmd;
 
 	if (strcmp(prod, "LGR100") == 0) {
-		setup_lgr100_cardboard(ohd, info.views[0].display.w_meters, info.views[0].display.h_meters);
+		setup_lgr100(ohd, info.views[0].display.w_meters, info.views[0].display.h_meters);
 		ohd->recenter_on_key = true;
 	}
 	ohd->yaw_offset = (struct xrt_quat)XRT_QUAT_IDENTITY;
