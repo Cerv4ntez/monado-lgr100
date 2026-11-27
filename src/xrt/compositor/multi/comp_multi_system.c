@@ -43,6 +43,15 @@
 #endif
 
 
+/*!
+ * Keep the native compositor session running (rendering black) even when no
+ * app session is active. Needed for HMDs that turn their display off when no
+ * video arrives (LG R100): it keeps the video signal alive and lets the
+ * direct mode target notice and recover a lost display while idle.
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(keep_running, "XRT_COMPOSITOR_KEEP_RUNNING", false)
+
+
 /*
  *
  * Render thread.
@@ -428,6 +437,13 @@ update_session_state_locked(struct multi_system_compositor *msc)
 
 	switch (msc->sessions.state) {
 	case MULTI_SYSTEM_STATE_INIT_WARM_START:
+		if (debug_get_bool_option_keep_running()) {
+			msc->sessions.state = MULTI_SYSTEM_STATE_RUNNING;
+			xrt_comp_begin_session(xc, &begin_session_info);
+			U_LOG_I("Starting native session and keeping it running (XRT_COMPOSITOR_KEEP_RUNNING).");
+			break;
+		}
+
 		// Produce at least one frame on init.
 		msc->sessions.state = MULTI_SYSTEM_STATE_STOPPING;
 		xrt_comp_begin_session(xc, &begin_session_info);
@@ -445,7 +461,7 @@ update_session_state_locked(struct multi_system_compositor *msc)
 		break;
 
 	case MULTI_SYSTEM_STATE_RUNNING:
-		if (msc->sessions.active_count > 0) {
+		if (msc->sessions.active_count > 0 || debug_get_bool_option_keep_running()) {
 			break;
 		}
 
