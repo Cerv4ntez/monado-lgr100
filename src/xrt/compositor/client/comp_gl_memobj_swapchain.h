@@ -27,12 +27,27 @@ extern "C" {
  * @ingroup comp_client
  * @implements xrt_swapchain_gl
  */
+#define CLIENT_GL_MAX_STAGED_LAYERS 16
+
 struct client_gl_memobj_swapchain
 {
 	struct client_gl_swapchain base;
 
 	// GLuint
 	unsigned int memory[XRT_MAX_SWAPCHAIN_IMAGES];
+
+	/*!
+	 * Cross-GPU (client on another GPU than the compositor): the app's
+	 * textures are local; for colour, each layer of the shared linear
+	 * memory is imported as its own linear 2D texture and the layers are
+	 * copied over on release. Depth stays local (never read by the
+	 * compositor).
+	 */
+	bool staged;
+	bool local_only;
+	uint32_t layer_count;
+	uint32_t width, height;
+	unsigned int shadow[XRT_MAX_SWAPCHAIN_IMAGES][CLIENT_GL_MAX_STAGED_LAYERS];
 };
 
 /*!

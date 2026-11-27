@@ -282,6 +282,7 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 	bool is_linear;
 	uint64_t linear_row_pitch;
 	uint64_t linear_layer_pitch;
+	bool cross_gpu;
 
 	xret = ipc_call_swapchain_create( //
 	    icc->ipc_c,                   // connection
@@ -293,6 +294,7 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 	    &is_linear,                   // out
 	    &linear_row_pitch,            // out
 	    &linear_layer_pitch,          // out
+	    &cross_gpu,                   // out
 	    remote_handles,               // handles
 	    XRT_MAX_SWAPCHAIN_IMAGES);    // handles
 	if (xret == XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED) {
@@ -320,6 +322,7 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 		ics->base.images[i].is_linear = is_linear;
 		ics->base.images[i].linear_row_pitch = linear_row_pitch;
 		ics->base.images[i].linear_layer_pitch = linear_layer_pitch;
+		ics->base.images[i].cross_gpu = cross_gpu;
 	}
 
 	*out_xsc = &ics->base.base;

@@ -21,7 +21,8 @@
 			{"name": "use_dedicated_allocation", "type": "bool"},
 			{"name": "is_linear", "type": "bool"},
 			{"name": "linear_row_pitch", "type": "uint64_t"},
-			{"name": "linear_layer_pitch", "type": "uint64_t"}
+			{"name": "linear_layer_pitch", "type": "uint64_t"},
+			{"name": "cross_gpu", "type": "bool"}
 		],
 		"out_handles": {"type": "xrt_graphics_buffer_handle_t"}
 	},

@@ -2196,6 +2196,14 @@ struct xrt_image_native
 	uint64_t linear_layer_pitch;
 
 	/*!
+	 * The client renders on a different GPU than the compositor. Clients
+	 * then render to local images and copy linear colour images in (see
+	 * @ref linear_row_pitch); images the compositor never reads (depth)
+	 * stay local.
+	 */
+	bool cross_gpu;
+
+	/*!
 	 * Is the native buffer handle a DXGI handle?
 	 *
 	 * - If true, it is some kind of weird global handle, not reference counted, but

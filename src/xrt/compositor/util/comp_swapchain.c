@@ -542,6 +542,7 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
 		sc->base.images[i].is_linear = sc->vkic.images[i].is_linear;
 		sc->base.images[i].linear_row_pitch = sc->vkic.images[i].linear_row_pitch;
 		sc->base.images[i].linear_layer_pitch = sc->vkic.images[i].linear_layer_pitch;
+		sc->base.images[i].cross_gpu = vk->linear_swapchain_images;
 	}
 
 	xrt_result_t res = do_post_create_vulkan_setup(vk, info, sc);

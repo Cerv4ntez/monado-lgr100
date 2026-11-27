@@ -1668,6 +1668,7 @@ ipc_handle_swapchain_create(volatile struct ipc_client_state *ics,
                             bool *out_is_linear,
                             uint64_t *out_linear_row_pitch,
                             uint64_t *out_linear_layer_pitch,
+                            bool *out_cross_gpu,
                             uint32_t max_handle_capacity,
                             xrt_graphics_buffer_handle_t *out_handles,
                             uint32_t *out_handle_count)
@@ -1721,6 +1722,7 @@ ipc_handle_swapchain_create(volatile struct ipc_client_state *ics,
 	*out_is_linear = xscn->images[0].is_linear;
 	*out_linear_row_pitch = xscn->images[0].linear_row_pitch;
 	*out_linear_layer_pitch = xscn->images[0].linear_layer_pitch;
+	*out_cross_gpu = xscn->images[0].cross_gpu;
 	*out_id = index;
 	*out_image_count = xsc->image_count;
 

@@ -54,7 +54,8 @@ struct client_vk_swapchain
 	 * GPU, the release command buffers copy each layer into the shared
 	 * (linear, compositor GPU) memory, imported here as buffers.
 	 */
-	bool staged;
+	bool staged;      //!< Local images, layers copied into staging_buffers on release.
+	bool local_only;  //!< Local images, nothing copied (the compositor doesn't read them, e.g. depth).
 	VkBuffer staging_buffers[XRT_MAX_SWAPCHAIN_IMAGES];
 	VkDeviceMemory staging_mems[XRT_MAX_SWAPCHAIN_IMAGES];
 

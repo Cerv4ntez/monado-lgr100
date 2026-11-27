@@ -673,30 +673,46 @@ staged_texel_size(VkFormat format)
 	}
 }
 
-/*!
- * Linear array images are laid out differently by different drivers, so a
- * client on another GPU can't import them as images. It renders to a local
- * image and copies each layer into the shared memory instead, which needs
- * the pitches to be whole texels (and offsets 4 byte aligned).
- */
-static bool
-should_stage(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, const struct xrt_image_native *native)
+enum staging_mode
 {
-	if (!native->is_linear || info->array_size <= 1) {
-		return false;
+	STAGING_NONE,  //!< Import the shared image directly.
+	STAGING_COPY,  //!< Render locally, copy all layers into the shared (linear) memory on release.
+	STAGING_LOCAL, //!< Render locally, nothing to copy: the compositor never reads it (depth).
+};
+
+/*!
+ * Clients on another GPU than the compositor render to local images: that
+ * keeps rendering in the app GPU's own memory, and linear array images are
+ * laid out differently by different drivers anyway, so importing them as
+ * images doesn't work. Colour gets copied into the shared memory at the
+ * compositor's pitches (whole texels, 4 byte aligned offsets needed); depth
+ * and stencil are never read by the compositor and stay local.
+ */
+static enum staging_mode
+get_staging_mode(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, const struct xrt_image_native *native)
+{
+	if (!native->cross_gpu) {
+		return STAGING_NONE;
+	}
+
+	VkImageAspectFlags aspect = vk_csci_get_barrier_aspect_mask((VkFormat)info->format);
+	if ((aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0) {
+		return STAGING_LOCAL;
 	}
 
 	uint32_t texel = staged_texel_size((VkFormat)info->format);
-	if (texel == 0 || native->linear_row_pitch == 0 || native->linear_row_pitch % texel != 0 ||
-	    native->linear_layer_pitch % texel != 0 || native->linear_layer_pitch % 4 != 0) {
+	if (!native->is_linear || texel == 0 || native->linear_row_pitch == 0 ||
+	    native->linear_row_pitch % texel != 0 || native->linear_layer_pitch % texel != 0 ||
+	    native->linear_layer_pitch % 4 != 0) {
 		VK_WARN(vk,
-		        "Cross-GPU array swapchain (format %u, row pitch %" PRIu64 ", layer pitch %" PRIu64
+		        "Cross-GPU swapchain (format %u, %u mips, row pitch %" PRIu64 ", layer pitch %" PRIu64
 		        ") can't be copied, its image will likely be garbled",
-		        (unsigned)info->format, native->linear_row_pitch, native->linear_layer_pitch);
-		return false;
+		        (unsigned)info->format, info->mip_count, native->linear_row_pitch,
+		        native->linear_layer_pitch);
+		return STAGING_NONE;
 	}
 
-	return true;
+	return STAGING_COPY;
 }
 
 //! Local (app GPU) image the app renders to, the layers get copied out on release.
@@ -948,19 +964,22 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	sc->c = c;
 	sc->xscn = xscn;
 
-	sc->staged = should_stage(vk, &xinfo, &xscn->images[0]);
-	if (sc->staged) {
+	enum staging_mode mode = get_staging_mode(vk, &xinfo, &xscn->images[0]);
+	sc->staged = mode == STAGING_COPY;
+	sc->local_only = mode == STAGING_LOCAL;
+	if (mode != STAGING_NONE) {
 		VK_INFO(vk,
-		        "Cross-GPU array swapchain %ux%u x%u: rendering locally, copying layers out "
-		        "(row pitch %" PRIu64 ", layer pitch %" PRIu64 ")",
-		        xinfo.width, xinfo.height, xinfo.array_size, xscn->images[0].linear_row_pitch,
-		        xscn->images[0].linear_layer_pitch);
+		        "Cross-GPU swapchain %ux%u x%u (format %u): rendering locally%s (row pitch %" PRIu64
+		        ", layer pitch %" PRIu64 ")",
+		        xinfo.width, xinfo.height, xinfo.array_size, (unsigned)xinfo.format,
+		        sc->staged ? ", copying layers out" : ", not shared (compositor doesn't read it)",
+		        xscn->images[0].linear_row_pitch, xscn->images[0].linear_layer_pitch);
 	}
 
 	for (uint32_t i = 0; i < xsc->image_count; i++) {
-		if (sc->staged) {
+		if (sc->staged || sc->local_only) {
 			ret = create_staged_image(vk, &xinfo, &sc->base.images[i], &sc->mems[i]);
-			if (ret == VK_SUCCESS) {
+			if (ret == VK_SUCCESS && sc->staged) {
 				ret = import_staging_buffer(vk, &xscn->images[i], &sc->staging_buffers[i],
 				                            &sc->staging_mems[i]);
 			}
@@ -1044,6 +1063,8 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 			// The image stays with the app, its layers go out through the shared buffer.
 			record_staged_copy(vk, sc->release[i], &xinfo, &xscn->images[i], sc->base.images[i],
 			                   sc->staging_buffers[i], barrier_access_mask, barrier_optimal_layout);
+		} else if (sc->local_only) {
+			// Nothing leaves the app's GPU, nothing to hand over.
 		} else {
 			vk->vkCmdPipelineBarrier(                 //
 			    sc->release[i],                       // commandBuffer
