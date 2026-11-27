@@ -12,6 +12,8 @@
 #include "comp_window_direct.h"
 
 #include "util/u_misc.h"
+#include "util/u_time.h"
+#include "os/os_time.h"
 
 
 static inline struct vk_bundle *
@@ -85,15 +87,38 @@ get_primary_display_mode(struct comp_target_swapchain *cts,
 	uint32_t mode_count = 0;
 	VkResult ret;
 
-	// Get plane properties
-	ret = vk_enumerate_display_mode_properties( //
-	    vk,                                     //
-	    vk->physical_device,                    //
-	    display,                                //
-	    &mode_count,                            //
-	    &mode_properties);                      //
-	if (ret != VK_SUCCESS) {
-		COMP_ERROR(ct->c, "vk_enumerate_display_mode_properties: %s", vk_result_string(ret));
+	/*
+	 * Get the modes. The driver re-probes the connector for this, and a
+	 * display that was just handed over (lease) or is still training can
+	 * report no modes for a moment (EDID read in flight), so retry briefly.
+	 */
+	for (int attempt = 0; attempt < 10; attempt++) {
+		if (attempt > 0) {
+			os_nanosleep(100 * U_TIME_1MS_IN_NS);
+		}
+		free(mode_properties);
+		mode_properties = NULL;
+		mode_count = 0;
+
+		ret = vk_enumerate_display_mode_properties( //
+		    vk,                                     //
+		    vk->physical_device,                    //
+		    display,                                //
+		    &mode_count,                            //
+		    &mode_properties);                      //
+		if (ret != VK_SUCCESS) {
+			COMP_ERROR(ct->c, "vk_enumerate_display_mode_properties: %s", vk_result_string(ret));
+			return VK_NULL_HANDLE;
+		}
+		if (mode_count > 0) {
+			break;
+		}
+		COMP_WARN(ct->c, "Display reports no modes (attempt %d), retrying", attempt + 1);
+	}
+
+	if (mode_count == 0) {
+		COMP_ERROR(ct->c, "Display has no modes");
+		free(mode_properties);
 		return VK_NULL_HANDLE;
 	}
 
