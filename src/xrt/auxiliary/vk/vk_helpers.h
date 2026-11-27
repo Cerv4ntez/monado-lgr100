@@ -237,6 +237,13 @@ struct vk_bundle
 	//! Is the GPU a tegra device.
 	bool is_tegra;
 
+	/*!
+	 * Allocate swapchain images with linear tiling where possible, set when
+	 * clients render on a different GPU than this device (cross-GPU), the
+	 * optimal tilings of different GPUs don't match.
+	 */
+	bool linear_swapchain_images;
+
 
 	VkDebugReportCallbackEXT debug_report_cb;
 

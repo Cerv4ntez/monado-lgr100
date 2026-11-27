@@ -245,6 +245,42 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 		image_create_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 	}
 
+	/*
+	 * Cross-GPU clients need linear images, optimal tiling differs between
+	 * GPUs. Only single layer, single mip colour images: the linear layout of
+	 * those matches between drivers (row pitch aligned to 256 bytes), the
+	 * pitch of linear array images does not (RADV gfx12 aligns to 128).
+	 */
+	VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
+	if (vk->linear_swapchain_images) {
+		VkPhysicalDeviceImageFormatInfo2 linear_info = {
+		    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+		    .format = image_format,
+		    .type = VK_IMAGE_TYPE_2D,
+		    .tiling = VK_IMAGE_TILING_LINEAR,
+		    .usage = image_usage,
+		    .flags = image_create_flags,
+		};
+		VkImageFormatProperties2 linear_props = {
+		    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+		};
+		bool simple = info->mip_count == 1 && info->array_size == 1 && info->face_count == 1 &&
+		              (image_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0;
+		bool supported = simple && vk->vkGetPhysicalDeviceImageFormatProperties2( //
+		                               vk->physical_device, &linear_info, &linear_props) == VK_SUCCESS;
+		if (supported) {
+			tiling = VK_IMAGE_TILING_LINEAR;
+		} else if ((image_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0) {
+			// Depth can't be linear; only matters if the compositor uses depth layers.
+			U_LOG_D("create_image: cross-GPU client, depth swapchain stays optimal");
+		} else {
+			U_LOG_W("create_image: cross-GPU client, but swapchain (%ux%u, %u mips, %u layers, %u faces, "
+			        "format %d) can't be linear, the client's image will likely be garbled",
+			        info->width, info->height, info->mip_count, info->array_size, info->face_count,
+			        image_format);
+		}
+	}
+
 	VkImageCreateInfo create_info = {
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
 	    .pNext = next_chain,
@@ -255,7 +291,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	    .mipLevels = info->mip_count,
 	    .arrayLayers = info->array_size * info->face_count,
 	    .samples = VK_SAMPLE_COUNT_1_BIT,
-	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+	    .tiling = tiling,
 	    .usage = image_usage,
 	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
 	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -361,6 +397,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	out_image->memory = device_memory;
 	out_image->size = memory_requirements.memoryRequirements.size;
 	out_image->use_dedicated_allocation = use_dedicated_allocation;
+	out_image->is_linear = tiling == VK_IMAGE_TILING_LINEAR;
 
 	return ret;
 }
@@ -475,6 +512,7 @@ vk_ic_from_natives(struct vk_bundle *vk,
 
 		VK_NAME_IMAGE(vk, out_vkic->images[i].handle, "vk_image_collection image");
 		VK_NAME_DEVICE_MEMORY(vk, out_vkic->images[i].memory, "vk_image_collection device_memory");
+		out_vkic->images[i].is_linear = native_images[i].is_linear;
 
 		native_images[i].handle = buf;
 	}

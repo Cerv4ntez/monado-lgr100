@@ -143,6 +143,12 @@ ogl_import_from_native(struct xrt_image_native *natives,
 #endif
 		CHECK_GL();
 
+		// Must match the exporter's layout (cross-GPU images are linear).
+		if (natives[i].is_linear) {
+			glTextureParameteri(results->textures[i], GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+			CHECK_GL();
+		}
+
 		if (info->array_size == 1) {
 			glTextureStorageMem2DEXT( //
 			    results->textures[i], //

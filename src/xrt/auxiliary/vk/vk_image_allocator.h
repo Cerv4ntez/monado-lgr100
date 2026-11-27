@@ -30,6 +30,7 @@ struct vk_image
 	VkDeviceMemory memory;
 	VkDeviceSize size;
 	bool use_dedicated_allocation;
+	bool is_linear;
 };
 
 struct vk_image_collection

@@ -135,6 +135,11 @@ client_gl_memobj_swapchain_create(struct xrt_compositor *xc,
 		// We have consumed this now, make sure it's not freed again.
 		xscn->images[i].handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
 
+		// Must match the exporter's layout (cross-GPU images are linear).
+		if (xscn->images[i].is_linear) {
+			glTexParameteri(tex_target, GL_TEXTURE_TILING_EXT, GL_LINEAR_TILING_EXT);
+		}
+
 		if (info->array_size == 1) {
 			glTexStorageMem2DEXT(tex_target, info->mip_count, (GLuint)info->format, info->width,
 			                     info->height, sc->memory[i], 0);

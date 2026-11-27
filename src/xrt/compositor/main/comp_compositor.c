@@ -93,6 +93,7 @@
 #define WINDOW_TITLE "Monado"
 
 DEBUG_GET_ONCE_BOOL_OPTION(disable_deferred, "XRT_COMPOSITOR_DISABLE_DEFERRED", false)
+DEBUG_GET_ONCE_BOOL_OPTION(linear_swapchains, "XRT_COMPOSITOR_LINEAR_SWAPCHAINS", false)
 
 
 /*
@@ -735,6 +736,18 @@ compositor_init_vulkan(struct comp_compositor *c)
 	c->settings.selected_gpu_index = vk_res.selected_gpu_index;
 	c->settings.client_gpu_deviceLUID = vk_res.client_gpu_deviceLUID;
 	c->settings.client_gpu_deviceLUID_valid = vk_res.client_gpu_deviceLUID_valid;
+
+	/*
+	 * Clients on another GPU can't use images in our GPU's optimal tiling,
+	 * give them linear images. XRT_COMPOSITOR_LINEAR_SWAPCHAINS forces it.
+	 */
+	bool cross_gpu = memcmp(vk_res.client_gpu_deviceUUID.data, vk_res.selected_gpu_deviceUUID.data,
+	                        sizeof(vk_res.client_gpu_deviceUUID.data)) != 0;
+	vk->linear_swapchain_images = cross_gpu || debug_get_bool_option_linear_swapchains();
+	if (vk->linear_swapchain_images) {
+		COMP_INFO(c, "Clients render on GPU %d, compositor on GPU %d: using linear swapchain images%s",
+		          vk_res.client_gpu_index, vk_res.selected_gpu_index, cross_gpu ? "" : " (forced)");
+	}
 
 	// Tie the lifetimes of swapchains to Vulkan.
 	xrt_result_t xret = comp_swapchain_shared_init(&c->base.cscs, vk);

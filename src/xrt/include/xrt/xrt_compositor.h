@@ -2179,6 +2179,14 @@ struct xrt_image_native
 	bool use_dedicated_allocation;
 
 	/*!
+	 * Is the image laid out linearly (VK_IMAGE_TILING_LINEAR) instead of
+	 * the GPU specific optimal tiling. Used when the client renders on a
+	 * different GPU than the compositor, the importer must use the same
+	 * tiling.
+	 */
+	bool is_linear;
+
+	/*!
 	 * Is the native buffer handle a DXGI handle?
 	 *
 	 * - If true, it is some kind of weird global handle, not reference counted, but

@@ -242,6 +242,7 @@ tmp_take(struct tmp *t,
 
 		native_images[i].size = t->vkic.images[i].size;
 		native_images[i].use_dedicated_allocation = t->vkic.images[i].use_dedicated_allocation;
+		native_images[i].is_linear = t->vkic.images[i].is_linear;
 		native_images[i].handle = t->handles[i]; // Move
 
 		t->srgb_views[i] = VK_NULL_HANDLE;
