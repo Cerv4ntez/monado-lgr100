@@ -23,6 +23,17 @@ comp_window_direct_create_surface(struct comp_target_swapchain *cts,
                                   uint32_t width,
                                   uint32_t height);
 
+/*!
+ * Like @ref comp_window_direct_create_surface, but queries the display modes
+ * at most @p mode_query_attempts times (100 ms apart) before giving up.
+ */
+VkResult
+comp_window_direct_create_surface_attempts(struct comp_target_swapchain *cts,
+                                           VkDisplayKHR display,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t mode_query_attempts);
+
 #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
 
 int

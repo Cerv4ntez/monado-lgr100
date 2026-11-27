@@ -78,6 +78,7 @@ print_modes(struct comp_target *ct, VkDisplayModePropertiesKHR *mode_properties,
 static VkDisplayModeKHR
 get_primary_display_mode(struct comp_target_swapchain *cts,
                          VkDisplayKHR display,
+                         uint32_t mode_query_attempts,
                          uint32_t *out_width,
                          uint32_t *out_height)
 {
@@ -92,7 +93,7 @@ get_primary_display_mode(struct comp_target_swapchain *cts,
 	 * display that was just handed over (lease) or is still training can
 	 * report no modes for a moment (EDID read in flight), so retry briefly.
 	 */
-	for (int attempt = 0; attempt < 10; attempt++) {
+	for (uint32_t attempt = 0; attempt < mode_query_attempts; attempt++) {
 		if (attempt > 0) {
 			os_nanosleep(100 * U_TIME_1MS_IN_NS);
 		}
@@ -113,7 +114,9 @@ get_primary_display_mode(struct comp_target_swapchain *cts,
 		if (mode_count > 0) {
 			break;
 		}
-		COMP_WARN(ct->c, "Display reports no modes (attempt %d), retrying", attempt + 1);
+		if (attempt + 1 < mode_query_attempts) {
+			COMP_WARN(ct->c, "Display reports no modes (attempt %u), retrying", attempt + 1);
+		}
 	}
 
 	if (mode_count == 0) {
@@ -197,6 +200,17 @@ comp_window_direct_create_surface(struct comp_target_swapchain *cts,
                                   uint32_t width,
                                   uint32_t height)
 {
+	// A display that was just leased can report no modes for a moment.
+	return comp_window_direct_create_surface_attempts(cts, display, width, height, 10);
+}
+
+VkResult
+comp_window_direct_create_surface_attempts(struct comp_target_swapchain *cts,
+                                           VkDisplayKHR display,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t mode_query_attempts)
+{
 	struct vk_bundle *vk = get_vk(cts);
 	VkDisplayPlanePropertiesKHR *plane_properties = NULL;
 	uint32_t plane_property_count = 0;
@@ -226,6 +240,7 @@ comp_window_direct_create_surface(struct comp_target_swapchain *cts,
 	VkDisplayModeKHR display_mode = get_primary_display_mode( //
 	    cts,                                                  //
 	    display,                                              //
+	    mode_query_attempts,                                  //
 	    &mode_width,                                          //
 	    &mode_height);                                        //
 

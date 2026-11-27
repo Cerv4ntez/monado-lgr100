@@ -227,7 +227,8 @@ static VkResult
 comp_window_direct_wayland_create_surface(struct comp_window_direct_wayland *w,
                                           VkSurfaceKHR *surface,
                                           uint32_t width,
-                                          uint32_t height)
+                                          uint32_t height,
+                                          uint32_t mode_query_attempts)
 {
 	struct vk_bundle *vk = get_vk(w);
 	w->vk_display = VK_NULL_HANDLE;
@@ -253,7 +254,7 @@ comp_window_direct_wayland_create_surface(struct comp_window_direct_wayland *w,
 	// The driver now owns the leased fd and closes it in vkReleaseDisplayEXT.
 	w->lease->acquired = true;
 
-	ret = comp_window_direct_create_surface(&w->base, w->vk_display, width, height);
+	ret = comp_window_direct_create_surface_attempts(&w->base, w->vk_display, width, height, mode_query_attempts);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(w->base.base.c, "Failed to create surface: %s", vk_result_string(ret));
 	}
@@ -267,7 +268,8 @@ comp_window_direct_wayland_init_swapchain(struct comp_target *w, uint32_t width,
 	struct comp_window_direct_wayland *w_wayland = (struct comp_window_direct_wayland *)w;
 	VkResult ret;
 
-	ret = comp_window_direct_wayland_create_surface(w_wayland, &w_wayland->base.surface.handle, width, height);
+	// At startup there is nothing to fall back to, give the display up to a second.
+	ret = comp_window_direct_wayland_create_surface(w_wayland, &w_wayland->base.surface.handle, width, height, 10);
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(w->c, "Failed to create surface!");
 		return false;
@@ -779,11 +781,17 @@ direct_wayland_try_reacquire(struct comp_window_direct_wayland *w)
 	}
 
 	// The extent is ignored, direct mode always uses the extent of the mode.
+	/*
+	 * Query the modes only once: the first lease after the display comes
+	 * back can be stale and report no modes, a fresh lease is the faster
+	 * way out (the headset gives up a few seconds after HPD returns).
+	 */
 	VkResult ret = comp_window_direct_wayland_create_surface( //
 	    w,                                                    //
 	    &w->base.surface.handle,                              //
 	    ct->c->settings.preferred.width,                      //
-	    ct->c->settings.preferred.height);                    //
+	    ct->c->settings.preferred.height,                     //
+	    1);                                                   //
 	if (ret != VK_SUCCESS) {
 		COMP_ERROR(ct->c, "Failed to re-create the direct mode surface, will retry");
 		if (!w->lease->acquired) {
