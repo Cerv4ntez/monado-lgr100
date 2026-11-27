@@ -356,6 +356,8 @@ struct ipc_server
 	struct u_process *process;
 
 	struct u_debug_gui *debug_gui;
+	//! Whether u_debug_gui_start has been called (needs the system devices).
+	bool debug_gui_started;
 
 	//! The @ref xrt_iface level system.
 	struct xrt_system *xsys;

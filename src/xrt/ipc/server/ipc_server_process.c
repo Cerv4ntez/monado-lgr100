@@ -900,6 +900,13 @@ ipc_server_init_system_if_available_locked(struct ipc_server *s,
 			// Always succeeds.
 			init_idevs(s);
 			init_tracking_origins(s);
+
+			// The debug GUI needs the devices; start it now if the
+			// system wasn't available when the server started.
+			if (!s->debug_gui_started) {
+				u_debug_gui_start(s->debug_gui, s->xinst, s->xsysd);
+				s->debug_gui_started = true;
+			}
 		}
 	}
 
@@ -1171,8 +1178,12 @@ ipc_server_main_common(const struct ipc_server_main_info *ismi,
 		U_LOG_CHK_ONLY_PRINT(log_level, xret, "ipc_server_init_system_if_available_locked");
 	}
 
-	// Start the debug UI now (if enabled).
-	u_debug_gui_start(s->debug_gui, s->xinst, s->xsysd);
+	// Start the debug UI now (if enabled), if there are devices to show;
+	// otherwise it starts once the system has been created.
+	if (s->xsysd != NULL && !s->debug_gui_started) {
+		u_debug_gui_start(s->debug_gui, s->xinst, s->xsysd);
+		s->debug_gui_started = true;
+	}
 
 	// Main loop.
 	ret = main_loop(s);
