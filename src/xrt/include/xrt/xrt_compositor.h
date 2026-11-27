@@ -2187,6 +2187,15 @@ struct xrt_image_native
 	bool is_linear;
 
 	/*!
+	 * For linear images: distance in bytes between rows, and between array
+	 * layers (0 for single layer images), layer 0 starts at offset 0. A
+	 * client on another GPU whose driver lays out linear arrays differently
+	 * uses these to write the layers into the memory itself.
+	 */
+	uint64_t linear_row_pitch;
+	uint64_t linear_layer_pitch;
+
+	/*!
 	 * Is the native buffer handle a DXGI handle?
 	 *
 	 * - If true, it is some kind of weird global handle, not reference counted, but

@@ -7,6 +7,7 @@
  * @ingroup aux_vk
  */
 
+#include <inttypes.h>
 #include "util/u_misc.h"
 #include "util/u_logging.h"
 #include "util/u_handles.h"
@@ -247,9 +248,11 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 
 	/*
 	 * Cross-GPU clients need linear images, optimal tiling differs between
-	 * GPUs. Only single layer, single mip colour images: the linear layout of
-	 * those matches between drivers (row pitch aligned to 256 bytes), the
-	 * pitch of linear array images does not (RADV gfx12 aligns to 128).
+	 * GPUs. Single layer linear images have the same layout on the drivers
+	 * we know (row pitch aligned to 256 bytes) and are imported directly.
+	 * Linear array layouts differ between drivers (RADV gfx12 aligns the
+	 * row pitch to 128 bytes), clients render those to a local image and
+	 * copy each layer in using the pitches we report (comp_vk_client).
 	 */
 	VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
 	if (vk->linear_swapchain_images) {
@@ -264,7 +267,7 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 		VkImageFormatProperties2 linear_props = {
 		    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
 		};
-		bool simple = info->mip_count == 1 && info->array_size == 1 && info->face_count == 1 &&
+		bool simple = info->mip_count == 1 && info->face_count == 1 &&
 		              (image_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0;
 		bool supported = simple && vk->vkGetPhysicalDeviceImageFormatProperties2( //
 		                               vk->physical_device, &linear_info, &linear_props) == VK_SUCCESS;
@@ -398,6 +401,27 @@ create_image(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info,
 	out_image->size = memory_requirements.memoryRequirements.size;
 	out_image->use_dedicated_allocation = use_dedicated_allocation;
 	out_image->is_linear = tiling == VK_IMAGE_TILING_LINEAR;
+	out_image->linear_row_pitch = 0;
+	out_image->linear_layer_pitch = 0;
+
+	if (out_image->is_linear) {
+		VkImageSubresource sub0 = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .arrayLayer = 0};
+		VkSubresourceLayout layout0 = {0};
+		vk->vkGetImageSubresourceLayout(vk->device, image, &sub0, &layout0);
+		out_image->linear_row_pitch = layout0.rowPitch;
+
+		if (info->array_size > 1) {
+			VkImageSubresource sub1 = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0, .arrayLayer = 1};
+			VkSubresourceLayout layout1 = {0};
+			vk->vkGetImageSubresourceLayout(vk->device, image, &sub1, &layout1);
+			out_image->linear_layer_pitch = layout1.offset - layout0.offset;
+		}
+
+		if (layout0.offset != 0) {
+			U_LOG_W("create_image: linear image layer 0 at offset %" PRIu64 ", cross-GPU clients assume 0",
+			        (uint64_t)layout0.offset);
+		}
+	}
 
 	return ret;
 }
@@ -513,6 +537,8 @@ vk_ic_from_natives(struct vk_bundle *vk,
 		VK_NAME_IMAGE(vk, out_vkic->images[i].handle, "vk_image_collection image");
 		VK_NAME_DEVICE_MEMORY(vk, out_vkic->images[i].memory, "vk_image_collection device_memory");
 		out_vkic->images[i].is_linear = native_images[i].is_linear;
+		out_vkic->images[i].linear_row_pitch = native_images[i].linear_row_pitch;
+		out_vkic->images[i].linear_layer_pitch = native_images[i].linear_layer_pitch;
 
 		native_images[i].handle = buf;
 	}

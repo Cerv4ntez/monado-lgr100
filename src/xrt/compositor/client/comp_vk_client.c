@@ -280,6 +280,16 @@ client_vk_swapchain_destroy(struct xrt_swapchain *xsc)
 			vk->vkFreeMemory(vk->device, sc->mems[i], NULL);
 			sc->mems[i] = VK_NULL_HANDLE;
 		}
+
+		if (sc->staging_buffers[i] != VK_NULL_HANDLE) {
+			vk->vkDestroyBuffer(vk->device, sc->staging_buffers[i], NULL);
+			sc->staging_buffers[i] = VK_NULL_HANDLE;
+		}
+
+		if (sc->staging_mems[i] != VK_NULL_HANDLE) {
+			vk->vkFreeMemory(vk->device, sc->staging_mems[i], NULL);
+			sc->staging_mems[i] = VK_NULL_HANDLE;
+		}
 	}
 
 	// Drop our reference, does NULL checking.
@@ -635,6 +645,261 @@ client_vk_compositor_get_swapchain_create_properties(struct xrt_compositor *xc,
 	return xrt_comp_get_swapchain_create_properties(to_native_compositor(xc), info, xsccp);
 }
 
+/*
+ *
+ * Cross-GPU array swapchains.
+ *
+ */
+
+//! Bytes per texel of the colour formats Monado offers for swapchains, 0 if unknown.
+static uint32_t
+staged_texel_size(VkFormat format)
+{
+	switch (format) {
+	case VK_FORMAT_R16G16B16A16_UNORM:
+	case VK_FORMAT_R16G16B16A16_SFLOAT: return 8;
+	case VK_FORMAT_R16G16B16_UNORM:
+	case VK_FORMAT_R16G16B16_SFLOAT: return 6;
+	case VK_FORMAT_R8G8B8A8_SRGB:
+	case VK_FORMAT_B8G8R8A8_SRGB:
+	case VK_FORMAT_R8G8B8A8_UNORM:
+	case VK_FORMAT_B8G8R8A8_UNORM:
+	case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return 4;
+	case VK_FORMAT_R8G8B8_SRGB:
+	case VK_FORMAT_R8G8B8_UNORM:
+	case VK_FORMAT_B8G8R8_UNORM: return 3;
+	case VK_FORMAT_R5G6B5_UNORM_PACK16: return 2;
+	default: return 0;
+	}
+}
+
+/*!
+ * Linear array images are laid out differently by different drivers, so a
+ * client on another GPU can't import them as images. It renders to a local
+ * image and copies each layer into the shared memory instead, which needs
+ * the pitches to be whole texels (and offsets 4 byte aligned).
+ */
+static bool
+should_stage(struct vk_bundle *vk, const struct xrt_swapchain_create_info *info, const struct xrt_image_native *native)
+{
+	if (!native->is_linear || info->array_size <= 1) {
+		return false;
+	}
+
+	uint32_t texel = staged_texel_size((VkFormat)info->format);
+	if (texel == 0 || native->linear_row_pitch == 0 || native->linear_row_pitch % texel != 0 ||
+	    native->linear_layer_pitch % texel != 0 || native->linear_layer_pitch % 4 != 0) {
+		VK_WARN(vk,
+		        "Cross-GPU array swapchain (format %u, row pitch %" PRIu64 ", layer pitch %" PRIu64
+		        ") can't be copied, its image will likely be garbled",
+		        (unsigned)info->format, native->linear_row_pitch, native->linear_layer_pitch);
+		return false;
+	}
+
+	return true;
+}
+
+//! Local (app GPU) image the app renders to, the layers get copied out on release.
+static VkResult
+create_staged_image(struct vk_bundle *vk,
+                    const struct xrt_swapchain_create_info *info,
+                    VkImage *out_image,
+                    VkDeviceMemory *out_mem)
+{
+	VkImageUsageFlags usage = vk_csci_get_image_usage_flags(vk, (VkFormat)info->format, info->bits);
+	if (usage == 0) {
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+	usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+	VkImageCreateFlags flags = 0;
+	if ((info->bits & XRT_SWAPCHAIN_USAGE_MUTABLE_FORMAT) != 0) {
+		flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+	}
+	if ((info->create & XRT_SWAPCHAIN_CREATE_PROTECTED_CONTENT) != 0) {
+		flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
+	}
+
+	VkFormat view_formats[XRT_MAX_SWAPCHAIN_CREATE_INFO_FORMAT_LIST_COUNT] = {0};
+	for (uint32_t i = 0; i < info->format_count; i++) {
+		view_formats[i] = (VkFormat)info->formats[i];
+	}
+	VkImageFormatListCreateInfoKHR format_list = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,
+	    .viewFormatCount = info->format_count,
+	    .pViewFormats = view_formats,
+	};
+	bool use_format_list = (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0 && vk->has_KHR_image_format_list &&
+	                       info->format_count > 0;
+
+	VkImageCreateInfo image_info = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+	    .pNext = use_format_list ? &format_list : NULL,
+	    .flags = flags,
+	    .imageType = VK_IMAGE_TYPE_2D,
+	    .format = (VkFormat)info->format,
+	    .extent = {.width = info->width, .height = info->height, .depth = 1},
+	    .mipLevels = info->mip_count,
+	    .arrayLayers = info->array_size,
+	    .samples = VK_SAMPLE_COUNT_1_BIT,
+	    .tiling = VK_IMAGE_TILING_OPTIMAL,
+	    .usage = usage,
+	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	    .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+
+	VkImage image = VK_NULL_HANDLE;
+	VkResult ret = vk->vkCreateImage(vk->device, &image_info, NULL, &image);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkCreateImage: %s", vk_result_string(ret));
+		return ret;
+	}
+
+	VkMemoryRequirements requirements = {0};
+	vk->vkGetImageMemoryRequirements(vk->device, image, &requirements);
+
+	ret = vk_alloc_and_bind_image_memory(vk, image, &requirements, NULL, "create_staged_image", out_mem);
+	if (ret != VK_SUCCESS) {
+		vk->vkDestroyImage(vk->device, image, NULL);
+		return ret;
+	}
+
+	*out_image = image;
+	return VK_SUCCESS;
+}
+
+//! The shared memory (allocated on the compositor's GPU) as a buffer to copy into, consumes the handle.
+static VkResult
+import_staging_buffer(struct vk_bundle *vk,
+                      struct xrt_image_native *native,
+                      VkBuffer *out_buffer,
+                      VkDeviceMemory *out_mem)
+{
+	VkExternalMemoryBufferCreateInfo external_info = {
+	    .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+	    .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
+	};
+	VkBufferCreateInfo buffer_info = {
+	    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+	    .pNext = &external_info,
+	    .size = native->size,
+	    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+	};
+
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkResult ret = vk->vkCreateBuffer(vk->device, &buffer_info, NULL, &buffer);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkCreateBuffer: %s", vk_result_string(ret));
+		return ret;
+	}
+
+	VkMemoryRequirements requirements = {0};
+	vk->vkGetBufferMemoryRequirements(vk->device, buffer, &requirements);
+
+	uint32_t memory_type_index = UINT32_MAX;
+	if (!vk_get_memory_type(vk, requirements.memoryTypeBits, 0, &memory_type_index)) {
+		VK_ERROR(vk, "No memory type for the staging buffer");
+		vk->vkDestroyBuffer(vk->device, buffer, NULL);
+		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	}
+
+#if defined(XRT_GRAPHICS_BUFFER_HANDLE_IS_FD)
+	VkImportMemoryFdInfoKHR import_info = {
+	    .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+	    .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT_KHR,
+	    .fd = native->handle,
+	};
+#else
+#error "cross-GPU staging only implemented for fd handles"
+#endif
+
+	VkMemoryAllocateInfo alloc_info = {
+	    .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	    .pNext = &import_info,
+	    .allocationSize = native->size,
+	    .memoryTypeIndex = memory_type_index,
+	};
+
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	ret = vk->vkAllocateMemory(vk->device, &alloc_info, NULL, &memory);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkAllocateMemory (import): %s", vk_result_string(ret));
+		vk->vkDestroyBuffer(vk->device, buffer, NULL);
+		return ret;
+	}
+	// Vulkan owns the fd now.
+	native->handle = XRT_GRAPHICS_BUFFER_HANDLE_INVALID;
+
+	ret = vk->vkBindBufferMemory(vk->device, buffer, memory, 0);
+	if (ret != VK_SUCCESS) {
+		VK_ERROR(vk, "vkBindBufferMemory: %s", vk_result_string(ret));
+		vk->vkFreeMemory(vk->device, memory, NULL);
+		vk->vkDestroyBuffer(vk->device, buffer, NULL);
+		return ret;
+	}
+
+	*out_buffer = buffer;
+	*out_mem = memory;
+	return VK_SUCCESS;
+}
+
+//! Copy all layers of the local image into the shared memory, recorded into the release command buffer.
+static void
+record_staged_copy(struct vk_bundle *vk,
+                   VkCommandBuffer cmd,
+                   const struct xrt_swapchain_create_info *info,
+                   const struct xrt_image_native *native,
+                   VkImage image,
+                   VkBuffer buffer,
+                   VkAccessFlags app_access,
+                   VkImageLayout app_layout)
+{
+	uint32_t texel = staged_texel_size((VkFormat)info->format);
+
+	VkImageMemoryBarrier to_src = {
+	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+	    .srcAccessMask = app_access,
+	    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+	    .oldLayout = app_layout,
+	    .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .image = image,
+	    .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS},
+	};
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0,
+	                         NULL, 1, &to_src);
+
+	VkBufferImageCopy regions[XRT_MAX_SWAPCHAIN_IMAGES * 8];
+	uint32_t region_count = 0;
+	for (uint32_t layer = 0; layer < info->array_size && region_count < ARRAY_SIZE(regions); layer++) {
+		regions[region_count++] = (VkBufferImageCopy){
+		    .bufferOffset = layer * native->linear_layer_pitch,
+		    .bufferRowLength = (uint32_t)(native->linear_row_pitch / texel),
+		    .bufferImageHeight = 0,
+		    .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1},
+		    .imageOffset = {0, 0, 0},
+		    .imageExtent = {info->width, info->height, 1},
+		};
+	}
+	vk->vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, region_count, regions);
+
+	// Hand the written memory to the compositor (external queue family).
+	VkBufferMemoryBarrier release = {
+	    .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+	    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+	    .dstAccessMask = 0,
+	    .srcQueueFamilyIndex = vk->main_queue->family_index,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL,
+	    .buffer = buffer,
+	    .offset = 0,
+	    .size = VK_WHOLE_SIZE,
+	};
+	vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 1,
+	                         &release, 0, NULL);
+}
+
 static xrt_result_t
 client_vk_swapchain_create(struct xrt_compositor *xc,
                            const struct xrt_swapchain_create_info *info,
@@ -683,8 +948,26 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 	sc->c = c;
 	sc->xscn = xscn;
 
+	sc->staged = should_stage(vk, &xinfo, &xscn->images[0]);
+	if (sc->staged) {
+		VK_INFO(vk,
+		        "Cross-GPU array swapchain %ux%u x%u: rendering locally, copying layers out "
+		        "(row pitch %" PRIu64 ", layer pitch %" PRIu64 ")",
+		        xinfo.width, xinfo.height, xinfo.array_size, xscn->images[0].linear_row_pitch,
+		        xscn->images[0].linear_layer_pitch);
+	}
+
 	for (uint32_t i = 0; i < xsc->image_count; i++) {
-		ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i], &sc->mems[i]);
+		if (sc->staged) {
+			ret = create_staged_image(vk, &xinfo, &sc->base.images[i], &sc->mems[i]);
+			if (ret == VK_SUCCESS) {
+				ret = import_staging_buffer(vk, &xscn->images[i], &sc->staging_buffers[i],
+				                            &sc->staging_mems[i]);
+			}
+		} else {
+			ret = vk_create_image_from_native(vk, &xinfo, &xscn->images[i], &sc->base.images[i],
+			                                  &sc->mems[i]);
+		}
 
 		if (ret != VK_SUCCESS) {
 			return XRT_ERROR_VULKAN;
@@ -757,17 +1040,23 @@ client_vk_swapchain_create(struct xrt_compositor *xc,
 		    1,                                  // imageMemoryBarrierCount
 		    &acquire);                          // pImageMemoryBarriers
 
-		vk->vkCmdPipelineBarrier(                 //
-		    sc->release[i],                       // commandBuffer
-		    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,   // srcStageMask
-		    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // dstStageMask
-		    0,                                    // dependencyFlags
-		    0,                                    // memoryBarrierCount
-		    NULL,                                 // pMemoryBarriers
-		    0,                                    // bufferMemoryBarrierCount
-		    NULL,                                 // pBufferMemoryBarriers
-		    1,                                    // imageMemoryBarrierCount
-		    &release);                            // pImageMemoryBarriers
+		if (sc->staged) {
+			// The image stays with the app, its layers go out through the shared buffer.
+			record_staged_copy(vk, sc->release[i], &xinfo, &xscn->images[i], sc->base.images[i],
+			                   sc->staging_buffers[i], barrier_access_mask, barrier_optimal_layout);
+		} else {
+			vk->vkCmdPipelineBarrier(                 //
+			    sc->release[i],                       // commandBuffer
+			    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,   // srcStageMask
+			    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, // dstStageMask
+			    0,                                    // dependencyFlags
+			    0,                                    // memoryBarrierCount
+			    NULL,                                 // pMemoryBarriers
+			    0,                                    // bufferMemoryBarrierCount
+			    NULL,                                 // pBufferMemoryBarriers
+			    1,                                    // imageMemoryBarrierCount
+			    &release);                            // pImageMemoryBarriers
+		}
 
 		ret = vk->vkEndCommandBuffer(sc->acquire[i]);
 		if (ret != VK_SUCCESS) {

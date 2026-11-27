@@ -49,6 +49,15 @@ struct client_vk_swapchain
 	// Memory
 	VkDeviceMemory mems[XRT_MAX_SWAPCHAIN_IMAGES];
 
+	/*!
+	 * Cross-GPU array swapchain: the images above are local to the app's
+	 * GPU, the release command buffers copy each layer into the shared
+	 * (linear, compositor GPU) memory, imported here as buffers.
+	 */
+	bool staged;
+	VkBuffer staging_buffers[XRT_MAX_SWAPCHAIN_IMAGES];
+	VkDeviceMemory staging_mems[XRT_MAX_SWAPCHAIN_IMAGES];
+
 	// Prerecorded swapchain image ownership/layout transition barriers
 	VkCommandBuffer acquire[XRT_MAX_SWAPCHAIN_IMAGES];
 	VkCommandBuffer release[XRT_MAX_SWAPCHAIN_IMAGES];

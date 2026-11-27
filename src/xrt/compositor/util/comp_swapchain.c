@@ -540,6 +540,8 @@ comp_swapchain_create_init(struct comp_swapchain *sc,
 		sc->base.images[i].size = sc->vkic.images[i].size;
 		sc->base.images[i].use_dedicated_allocation = sc->vkic.images[i].use_dedicated_allocation;
 		sc->base.images[i].is_linear = sc->vkic.images[i].is_linear;
+		sc->base.images[i].linear_row_pitch = sc->vkic.images[i].linear_row_pitch;
+		sc->base.images[i].linear_layer_pitch = sc->vkic.images[i].linear_layer_pitch;
 	}
 
 	xrt_result_t res = do_post_create_vulkan_setup(vk, info, sc);

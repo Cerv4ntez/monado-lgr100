@@ -280,6 +280,8 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 	uint64_t size;
 	bool use_dedicated_allocation;
 	bool is_linear;
+	uint64_t linear_row_pitch;
+	uint64_t linear_layer_pitch;
 
 	xret = ipc_call_swapchain_create( //
 	    icc->ipc_c,                   // connection
@@ -289,6 +291,8 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 	    &size,                        // out
 	    &use_dedicated_allocation,    // out
 	    &is_linear,                   // out
+	    &linear_row_pitch,            // out
+	    &linear_layer_pitch,          // out
 	    remote_handles,               // handles
 	    XRT_MAX_SWAPCHAIN_IMAGES);    // handles
 	if (xret == XRT_ERROR_SWAPCHAIN_FLAG_VALID_BUT_UNSUPPORTED) {
@@ -314,6 +318,8 @@ swapchain_server_create(struct ipc_client_compositor *icc,
 		ics->base.images[i].size = size;
 		ics->base.images[i].use_dedicated_allocation = use_dedicated_allocation;
 		ics->base.images[i].is_linear = is_linear;
+		ics->base.images[i].linear_row_pitch = linear_row_pitch;
+		ics->base.images[i].linear_layer_pitch = linear_layer_pitch;
 	}
 
 	*out_xsc = &ics->base.base;

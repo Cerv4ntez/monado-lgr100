@@ -31,6 +31,8 @@ struct vk_image
 	VkDeviceSize size;
 	bool use_dedicated_allocation;
 	bool is_linear;
+	VkDeviceSize linear_row_pitch;
+	VkDeviceSize linear_layer_pitch;
 };
 
 struct vk_image_collection
