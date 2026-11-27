@@ -39,3 +39,19 @@ qwerty_create_devices(enum u_logging_level log_level,
 
 	return XRT_SUCCESS;
 }
+
+xrt_result_t
+qwerty_create_controllers(enum u_logging_level log_level,
+                          struct xrt_device **out_left,
+                          struct xrt_device **out_right)
+{
+	struct qwerty_controller *qleft = qwerty_controller_create(true, NULL);
+	struct qwerty_controller *qright = qwerty_controller_create(false, NULL);
+
+	qwerty_system_create(NULL, qleft, qright, log_level);
+
+	*out_left = &qleft->base.base;
+	*out_right = &qright->base.base;
+
+	return XRT_SUCCESS;
+}

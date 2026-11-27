@@ -58,6 +58,17 @@ qwerty_create_devices(enum u_logging_level log_level,
                       struct xrt_device **out_left,
                       struct xrt_device **out_right);
 
+/*!
+ * Create only the two qwerty controllers, to go with a real HMD from another
+ * driver (QWERTY_COMBINE). They are not parented to that HMD.
+ *
+ * @ingroup drv_qwerty
+ */
+xrt_result_t
+qwerty_create_controllers(enum u_logging_level log_level,
+                          struct xrt_device **out_left,
+                          struct xrt_device **out_right);
+
 
 #ifdef __cplusplus
 }

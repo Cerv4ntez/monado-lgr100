@@ -31,6 +31,9 @@ DEBUG_GET_ONCE_LOG_OPTION(qwerty_log, "QWERTY_LOG", U_LOGGING_INFO)
 // Driver disabled by default for being experimental
 DEBUG_GET_ONCE_BOOL_OPTION(enable_qwerty, "QWERTY_ENABLE", false)
 
+// Real HMD from another builder, qwerty controllers added by the legacy builder
+DEBUG_GET_ONCE_BOOL_OPTION(combine_qwerty, "QWERTY_COMBINE", false)
+
 
 /*
  *
@@ -55,7 +58,7 @@ qwerty_estimate_system(struct xrt_builder *xb,
                        struct xrt_prober *xp,
                        struct xrt_builder_estimate *estimate)
 {
-	if (!debug_get_bool_option_enable_qwerty()) {
+	if (!debug_get_bool_option_enable_qwerty() || debug_get_bool_option_combine_qwerty()) {
 		return XRT_SUCCESS;
 	}
 

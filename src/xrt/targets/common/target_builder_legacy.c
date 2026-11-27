@@ -11,11 +11,20 @@
 #include "xrt/xrt_prober.h"
 
 #include "util/u_misc.h"
+#include "util/u_debug.h"
+#include "util/u_logging.h"
 #include "util/u_device.h"
 #include "util/u_builders.h"
 #include "util/u_system_helpers.h"
 
 #include "target_builder_interface.h"
+
+#ifdef XRT_BUILD_DRIVER_QWERTY
+#include "qwerty/qwerty_interface.h"
+
+DEBUG_GET_ONCE_BOOL_OPTION(legacy_qwerty_enable, "QWERTY_ENABLE", false)
+DEBUG_GET_ONCE_BOOL_OPTION(legacy_qwerty_combine, "QWERTY_COMBINE", false)
+#endif
 
 #include <assert.h>
 
@@ -179,6 +188,26 @@ legacy_open_system_impl(struct xrt_builder *xb,
 	if (gamepad_idx >= 0) {
 		gamepad = xsysd->xdevs[gamepad_idx];
 	}
+
+#ifdef XRT_BUILD_DRIVER_QWERTY
+	/*
+	 * QWERTY_ENABLE + QWERTY_COMBINE: a real HMD without controllers gets
+	 * mouse/keyboard controllers (input via the XRT_DEBUG_GUI window).
+	 */
+	if (debug_get_bool_option_legacy_qwerty_enable() && debug_get_bool_option_legacy_qwerty_combine() &&
+	    head != NULL && left == NULL && right == NULL &&
+	    xsysd->xdev_count + 2 <= ARRAY_SIZE(xsysd->xdevs)) {
+		struct xrt_device *qleft = NULL;
+		struct xrt_device *qright = NULL;
+		if (qwerty_create_controllers(U_LOGGING_INFO, &qleft, &qright) == XRT_SUCCESS) {
+			xsysd->xdevs[xsysd->xdev_count++] = qleft;
+			xsysd->xdevs[xsysd->xdev_count++] = qright;
+			left = qleft;
+			right = qright;
+			U_LOG_I("Added qwerty controllers to '%s' (QWERTY_COMBINE)", head->str);
+		}
+	}
+#endif
 
 	// Find hand tracking devices.
 	unobstructed_left_ht = u_system_devices_get_ht_device_unobstructed_left(xsysd);
