@@ -167,6 +167,19 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
 void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts);
 
+/*!
+ * Destroy the swapchain, its image views and the surface, but keep the
+ * semaphores and frame pacing state, so that a new surface can be created
+ * later (for example after a direct mode display was lost and re-acquired).
+ * The caller must make sure the GPU is no longer using the swapchain images.
+ *
+ * @protected @memberof comp_target_swapchain
+ *
+ * @ingroup comp_main
+ */
+void
+comp_target_swapchain_release_surface(struct comp_target_swapchain *cts);
+
 
 #ifdef __cplusplus
 }

@@ -1089,6 +1089,32 @@ comp_target_swapchain_override_extents(struct comp_target_swapchain *cts, VkExte
 }
 
 void
+comp_target_swapchain_release_surface(struct comp_target_swapchain *cts)
+{
+	struct vk_bundle *vk = get_vk(cts);
+
+	// The vblank thread uses the display, stop it; create_images restarts it.
+	if (cts->vblank.has_started) {
+		os_thread_helper_destroy(&cts->vblank.event_thread);
+		cts->vblank.has_started = false;
+		os_thread_helper_init(&cts->vblank.event_thread);
+	}
+
+	destroy_image_views(cts);
+	cts->base.image_count = 0;
+
+	if (cts->swapchain.handle != VK_NULL_HANDLE) {
+		vk->vkDestroySwapchainKHR(vk->device, cts->swapchain.handle, NULL);
+		cts->swapchain.handle = VK_NULL_HANDLE;
+	}
+
+	if (cts->surface.handle != VK_NULL_HANDLE) {
+		vk->vkDestroySurfaceKHR(vk->instance, cts->surface.handle, NULL);
+		cts->surface.handle = VK_NULL_HANDLE;
+	}
+}
+
+void
 comp_target_swapchain_cleanup(struct comp_target_swapchain *cts)
 {
 	struct vk_bundle *vk = get_vk(cts);

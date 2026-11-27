@@ -23,12 +23,21 @@
 #include "main/comp_window.h"
 #include "main/comp_window_direct.h"
 #include "util/u_debug.h"
+#include "util/u_time.h"
+#include "os/os_time.h"
 
 #ifndef VK_EXT_acquire_drm_display
 #error "Wayland direct requires the Vulkan extension VK_EXT_acquire_drm_display"
 #endif
 
 DEBUG_GET_ONCE_OPTION(requested_connector, "XRT_COMPOSITOR_WAYLAND_CONNECTOR", NULL)
+DEBUG_GET_ONCE_NUM_OPTION(connector_wait_s, "XRT_COMPOSITOR_WAYLAND_CONNECTOR_WAIT", 10)
+/*
+ * Only use lease devices that are this DRM node (any path to it, for example
+ * /dev/dri/by-path/pci-0000:08:00.0-card). Some compositors offer a connector
+ * through the lease devices of several GPUs, only one of them can lease it.
+ */
+DEBUG_GET_ONCE_OPTION(requested_drm_device, "XRT_COMPOSITOR_WAYLAND_DRM_DEVICE", NULL)
 
 struct direct_wayland_lease
 {
@@ -36,6 +45,8 @@ struct direct_wayland_lease
 
 	int leased_fd;
 	bool finished;
+	//! leased_fd was handed to vkAcquireDrmDisplayEXT, which now owns (and closes) it.
+	bool acquired;
 	struct wp_drm_lease_v1 *lease;
 };
 
@@ -44,6 +55,10 @@ struct direct_wayland_lease_connector
 	struct comp_window_direct_wayland *w;
 
 	uint32_t id;
+	//! All properties have been sent.
+	bool done;
+	//! The compositor no longer offers this connector object for leasing.
+	bool withdrawn;
 	char *name, *description;
 	struct wp_drm_lease_connector_v1 *connector;
 	struct direct_wayland_lease_device *dev;
@@ -75,6 +90,34 @@ struct comp_window_direct_wayland
 	struct direct_wayland_lease_connector *selected_connector;
 
 	VkDisplayKHR vk_display;
+
+	/*
+	 * Recovery from losing the display. Some HMDs (the LG R100) briefly
+	 * drop hotplug while resetting their display bridge and then give up
+	 * if no video arrives within a few seconds. The compositor revokes the
+	 * lease when the connector disappears, so we tear everything down and
+	 * lease the connector again as soon as it is offered again.
+	 */
+
+	//! Name of the leased connector, to find it again after it was lost.
+	char *connector_name;
+	//! Path of the DRM device the connector belongs to.
+	char *device_path;
+	//! The display was lost (lease revoked or surface lost), tear down at the next check.
+	bool lost;
+	//! Swapchain, surface, display and lease are gone, waiting to re-acquire.
+	bool torn_down;
+	int64_t lost_at_ns;
+	int64_t last_attempt_ns;
+
+	//! The comp_target_swapchain functions that we wrap to detect a lost surface.
+	VkResult (*swapchain_acquire)(struct comp_target *ct, uint32_t *out_index);
+	VkResult (*swapchain_present)(struct comp_target *ct,
+	                              VkQueue queue,
+	                              uint32_t index,
+	                              uint64_t timeline_semaphore_value,
+	                              int64_t desired_present_time_ns,
+	                              int64_t present_slop_ns);
 };
 
 static void
@@ -115,14 +158,21 @@ comp_window_direct_wayland_destroy(struct comp_target *w)
 	}
 
 	if (w_wayland->lease) {
-		close(w_wayland->lease->leased_fd);
-		wp_drm_lease_v1_destroy(w_wayland->lease->lease);
+		// Once acquired the fd belongs to the Vulkan driver.
+		if (!w_wayland->lease->acquired && w_wayland->lease->leased_fd >= 0) {
+			close(w_wayland->lease->leased_fd);
+		}
+		if (w_wayland->lease->lease) {
+			wp_drm_lease_v1_destroy(w_wayland->lease->lease);
+		}
 		free(w_wayland->lease);
 	}
 
 	if (w_wayland->display) {
 		wl_display_disconnect(w_wayland->display);
 	}
+	free(w_wayland->connector_name);
+	free(w_wayland->device_path);
 	free(w_wayland);
 }
 
@@ -136,7 +186,7 @@ static void
 _lease_fd(void *data, struct wp_drm_lease_v1 *wp_drm_lease_v1, int32_t leased_fd)
 {
 	struct direct_wayland_lease *lease = data;
-	COMP_DEBUG(lease->w->base.base.c, "Lease granted");
+	COMP_INFO(lease->w->base.base.c, "Lease granted");
 
 	lease->leased_fd = leased_fd;
 }
@@ -145,14 +195,22 @@ static void
 _lease_finished(void *data, struct wp_drm_lease_v1 *wp_drm_lease_v1)
 {
 	struct direct_wayland_lease *lease = data;
-	if (lease->leased_fd >= 0) {
+
+	// An acquired fd belongs to the Vulkan driver, vkReleaseDisplayEXT closes it.
+	if (lease->leased_fd >= 0 && !lease->acquired) {
 		close(lease->leased_fd);
 		lease->leased_fd = -1;
 	}
 
-	COMP_DEBUG(lease->w->base.base.c, "Lease has been closed");
 	lease->finished = true;
-	/* TODO handle graceful shutdown if lease is currently used */
+
+	struct comp_window_direct_wayland *w = lease->w;
+	if (lease == w->lease && lease->acquired) {
+		COMP_WARN(w->base.base.c, "Lease was revoked while in use (display lost?), will try to lease again");
+		w->lost = true;
+	} else {
+		COMP_DEBUG(w->base.base.c, "Lease has been closed");
+	}
 }
 
 static const struct wp_drm_lease_v1_listener lease_listener = {
@@ -187,6 +245,8 @@ comp_window_direct_wayland_create_surface(struct comp_window_direct_wayland *w,
 		COMP_ERROR(w->base.base.c, "vkAcquireDrmDisplayEXT failed: %s", vk_result_string(ret));
 		return ret;
 	}
+	// The driver now owns the leased fd and closes it in vkReleaseDisplayEXT.
+	w->lease->acquired = true;
 
 	ret = comp_window_direct_create_surface(&w->base, w->vk_display, width, height);
 	if (ret != VK_SUCCESS) {
@@ -274,6 +334,7 @@ static void
 _lease_connector_done(void *data, struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1)
 {
 	struct direct_wayland_lease_connector *conn = data;
+	conn->done = true;
 	COMP_INFO(conn->w->base.base.c, "[%s] connector %s (%s) id: %d", conn->dev->path, conn->name, conn->description,
 	          conn->id);
 }
@@ -282,9 +343,13 @@ static void
 _lease_connector_withdrawn(void *data, struct wp_drm_lease_connector_v1 *wp_drm_lease_connector_v1)
 {
 	struct direct_wayland_lease_connector *conn = data;
-	COMP_INFO(conn->w->base.base.c, "Connector %s has been withdrawn by the compositor", conn->name);
-	if (conn == conn->w->selected_connector && !conn->w->lease->lease) {
-		conn->w->selected_connector = NULL;
+	struct comp_window_direct_wayland *w = conn->w;
+	COMP_INFO(w->base.base.c, "Connector %s has been withdrawn by the compositor", conn->name);
+
+	// A connector is also withdrawn once we have leased it, that's expected.
+	conn->withdrawn = true;
+	if (conn == w->selected_connector && (w->lease == NULL || w->lease->lease == NULL)) {
+		w->selected_connector = NULL;
 	}
 }
 
@@ -374,6 +439,53 @@ static const struct wl_registry_listener registry_listener = {
     .global_remove = _registry_global_remove_cb,
 };
 
+// Does this lease device match XRT_COMPOSITOR_WAYLAND_DRM_DEVICE (if set)?
+static bool
+device_is_allowed(struct direct_wayland_lease_device *dev)
+{
+	const char *want = debug_get_option_requested_drm_device();
+	if (want == NULL) {
+		return true;
+	}
+	if (dev->path == NULL) {
+		return false;
+	}
+
+	char *a = realpath(want, NULL);
+	char *b = realpath(dev->path, NULL);
+	bool same = a != NULL && b != NULL && strcmp(a, b) == 0;
+	free(a);
+	free(b);
+	return same;
+}
+
+// Request a lease for the selected connector, the fd arrives later in _lease_fd.
+static bool
+submit_lease_request(struct comp_window_direct_wayland *w)
+{
+	struct wp_drm_lease_request_v1 *request =
+	    wp_drm_lease_device_v1_create_lease_request(w->selected_device->device);
+	if (!request) {
+		COMP_ERROR(w->base.base.c, "Failed to create lease request");
+		return false;
+	}
+
+	wp_drm_lease_request_v1_request_connector(request, w->selected_connector->connector);
+
+	struct direct_wayland_lease *lease = calloc(1, sizeof(struct direct_wayland_lease));
+	lease->w = w;
+	lease->leased_fd = -1;
+	lease->finished = false;
+	lease->acquired = false;
+	lease->lease = wp_drm_lease_request_v1_submit(request);
+
+	w->lease = lease;
+
+	wp_drm_lease_v1_add_listener(lease->lease, &lease_listener, lease);
+
+	return true;
+}
+
 // Find the connector matching name, return the first available if no match
 static bool
 get_named_connector_or_first(struct comp_window_direct_wayland *w, const char *name)
@@ -386,20 +498,25 @@ get_named_connector_or_first(struct comp_window_direct_wayland *w, const char *n
 			wl_display_dispatch(w->display);
 			continue;
 		}
-		if (dev->connectors) {
+		if (dev->connectors && device_is_allowed(dev)) {
 			/* Use the first connector available as default */
 			if (!w->selected_connector) {
-				w->selected_device = dev;
-				w->selected_connector = dev->connectors;
-				if (!name) {
+				for (conn = dev->connectors; conn; conn = conn->next) {
+					if (!conn->withdrawn) {
+						w->selected_device = dev;
+						w->selected_connector = conn;
+						break;
+					}
+				}
+				if (!name && w->selected_connector) {
 					return false;
 				}
 			}
 
 			// If no connector is chosen, we're done.
 			conn = dev->connectors;
-			while (conn) {
-				if (!strcmp(name, conn->name)) {
+			while (name && conn) {
+				if (!conn->withdrawn && conn->name && !strcmp(name, conn->name)) {
 					w->selected_device = dev;
 					w->selected_connector = conn;
 					return true;
@@ -442,6 +559,24 @@ comp_window_direct_wayland_init(struct comp_target *w)
 
 	bool found = get_named_connector_or_first(w_wayland, requested_connector);
 
+	// The connector may be briefly unavailable (another lease holder just
+	// released it, or the display is still coming up), give it a moment.
+	int64_t wait_until_ns = os_monotonic_get_ns() + (int64_t)debug_get_num_option_connector_wait_s() * U_TIME_1S_IN_NS;
+	while ((!w_wayland->selected_connector || (requested_connector && !found)) &&
+	       os_monotonic_get_ns() < wait_until_ns) {
+		struct pollfd pfd = {.fd = wl_display_get_fd(w_wayland->display), .events = POLLIN};
+		wl_display_flush(w_wayland->display);
+		if (wl_display_prepare_read(w_wayland->display) != 0) {
+			wl_display_dispatch_pending(w_wayland->display);
+		} else if (poll(&pfd, 1, 100) > 0) {
+			wl_display_read_events(w_wayland->display);
+			wl_display_dispatch_pending(w_wayland->display);
+		} else {
+			wl_display_cancel_read(w_wayland->display);
+		}
+		found = get_named_connector_or_first(w_wayland, requested_connector);
+	}
+
 	if (!w_wayland->selected_connector) {
 		COMP_INFO(w->c, "Found no connectors available for direct mode");
 		return false;
@@ -457,25 +592,17 @@ comp_window_direct_wayland_init(struct comp_target *w)
 	COMP_INFO(w->c, "Connector id %d %s (%s)", w_wayland->selected_connector->id,
 	          w_wayland->selected_connector->name, w_wayland->selected_connector->description);
 
-	struct wp_drm_lease_request_v1 *request =
-	    wp_drm_lease_device_v1_create_lease_request(w_wayland->selected_device->device);
-	if (!request) {
-		COMP_ERROR(w->c, "Failed to create lease request");
+	// Remember what we leased so we can find it again if the display is lost.
+	free(w_wayland->connector_name);
+	free(w_wayland->device_path);
+	w_wayland->connector_name = strdup(w_wayland->selected_connector->name);
+	w_wayland->device_path = strdup(w_wayland->selected_device->path);
+
+	if (!submit_lease_request(w_wayland)) {
 		return false;
 	}
 
-	wp_drm_lease_request_v1_request_connector(request, w_wayland->selected_connector->connector);
-
-	struct direct_wayland_lease *lease = calloc(1, sizeof(struct direct_wayland_lease));
-	lease->w = w_wayland;
-	lease->leased_fd = -1;
-	lease->finished = false;
-	lease->lease = wp_drm_lease_request_v1_submit(request);
-
-	w_wayland->lease = lease;
-
-	wp_drm_lease_v1_add_listener(lease->lease, &lease_listener, lease);
-
+	struct direct_wayland_lease *lease = w_wayland->lease;
 	while (lease->leased_fd < 0 && !lease->finished) {
 		if (wl_display_dispatch(w_wayland->display) == -1) {
 			COMP_ERROR(w->c, "wl_display roundtrip failed");
@@ -489,6 +616,217 @@ comp_window_direct_wayland_init(struct comp_target *w)
 	}
 
 	return true;
+}
+
+/*
+ *
+ * Recovery after the display was lost.
+ *
+ */
+
+static void
+release_lease(struct comp_window_direct_wayland *w)
+{
+	struct direct_wayland_lease *lease = w->lease;
+	if (lease == NULL) {
+		return;
+	}
+
+	// An acquired fd is owned (and closed) by the Vulkan driver.
+	if (!lease->acquired && lease->leased_fd >= 0) {
+		close(lease->leased_fd);
+	}
+
+	// Also ends the lease if the compositor hasn't already, later events for it are dropped.
+	if (lease->lease) {
+		wp_drm_lease_v1_destroy(lease->lease);
+	}
+
+	free(lease);
+	w->lease = NULL;
+}
+
+static void
+direct_wayland_teardown(struct comp_window_direct_wayland *w)
+{
+	struct vk_bundle *vk = get_vk(w);
+	struct comp_target *ct = &w->base.base;
+
+	COMP_WARN(ct->c, "Direct mode display %s lost, releasing it and waiting for it to come back",
+	          w->connector_name ? w->connector_name : "?");
+
+	// Make sure the GPU is done with the swapchain images before destroying them.
+	vk_queue_lock(vk->main_queue);
+	vk->vkQueueWaitIdle(vk->main_queue->queue);
+	vk_queue_unlock(vk->main_queue);
+
+	comp_target_swapchain_release_surface(&w->base);
+
+	if (w->vk_display != VK_NULL_HANDLE) {
+		// Also closes the leased fd if it was acquired.
+		vk->vkReleaseDisplayEXT(vk->physical_device, w->vk_display);
+		w->vk_display = VK_NULL_HANDLE;
+	}
+	w->base.display = VK_NULL_HANDLE;
+
+	release_lease(w);
+	w->selected_connector = NULL;
+
+	w->lost = false;
+	w->torn_down = true;
+	w->lost_at_ns = os_monotonic_get_ns();
+	w->last_attempt_ns = 0;
+}
+
+// Find our connector among the ones the compositor currently offers.
+static struct direct_wayland_lease_connector *
+find_offered_connector(struct comp_window_direct_wayland *w, struct direct_wayland_lease_device **out_dev)
+{
+	if (w->connector_name == NULL || w->device_path == NULL) {
+		return NULL;
+	}
+
+	for (struct direct_wayland_lease_device *dev = w->devices; dev != NULL; dev = dev->next) {
+		if (dev->path == NULL || strcmp(dev->path, w->device_path) != 0) {
+			continue;
+		}
+
+		for (struct direct_wayland_lease_connector *conn = dev->connectors; conn != NULL; conn = conn->next) {
+			if (!conn->done || conn->withdrawn || conn->name == NULL) {
+				continue;
+			}
+			if (strcmp(conn->name, w->connector_name) == 0) {
+				*out_dev = dev;
+				return conn;
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/*!
+ * Non-blocking, called every frame while the display is gone. Returns true
+ * once a new surface has been created, the renderer then recreates the
+ * swapchain and its renderings by itself.
+ */
+static bool
+direct_wayland_try_reacquire(struct comp_window_direct_wayland *w)
+{
+	struct comp_target *ct = &w->base.base;
+	struct vk_bundle *vk = get_vk(w);
+
+	// Pick up new connector offers and lease events.
+	comp_window_direct_wayland_flush(ct);
+
+	int64_t now_ns = os_monotonic_get_ns();
+
+	if (w->lease == NULL) {
+		// Don't hammer the compositor.
+		if (now_ns - w->last_attempt_ns < 50 * U_TIME_1MS_IN_NS) {
+			return false;
+		}
+		w->last_attempt_ns = now_ns;
+
+		struct direct_wayland_lease_device *dev = NULL;
+		struct direct_wayland_lease_connector *conn = find_offered_connector(w, &dev);
+		if (conn == NULL) {
+			return false;
+		}
+
+		COMP_INFO(ct->c, "Connector %s is offered again after %.0f ms, requesting lease", conn->name,
+		          (double)(now_ns - w->lost_at_ns) / U_TIME_1MS_IN_NS);
+
+		w->selected_device = dev;
+		w->selected_connector = conn;
+		if (!submit_lease_request(w)) {
+			w->selected_connector = NULL;
+		}
+		return false;
+	}
+
+	if (w->lease->finished) {
+		COMP_WARN(ct->c, "Lease request was refused, will retry");
+		release_lease(w);
+		w->selected_connector = NULL;
+		return false;
+	}
+
+	if (w->lease->leased_fd < 0) {
+		// Still waiting for the compositor.
+		return false;
+	}
+
+	// The extent is ignored, direct mode always uses the extent of the mode.
+	VkResult ret = comp_window_direct_wayland_create_surface( //
+	    w,                                                    //
+	    &w->base.surface.handle,                              //
+	    ct->c->settings.preferred.width,                      //
+	    ct->c->settings.preferred.height);                    //
+	if (ret != VK_SUCCESS) {
+		COMP_ERROR(ct->c, "Failed to re-create the direct mode surface, will retry");
+		if (w->vk_display != VK_NULL_HANDLE && w->lease->acquired) {
+			vk->vkReleaseDisplayEXT(vk->physical_device, w->vk_display);
+		}
+		w->vk_display = VK_NULL_HANDLE;
+		release_lease(w);
+		w->selected_connector = NULL;
+		return false;
+	}
+
+	w->base.display = w->vk_display;
+	w->torn_down = false;
+
+	COMP_INFO(ct->c, "Direct mode display %s re-acquired %.0f ms after it was lost", w->connector_name,
+	          (double)(os_monotonic_get_ns() - w->lost_at_ns) / U_TIME_1MS_IN_NS);
+
+	return true;
+}
+
+static bool
+comp_window_direct_wayland_check_ready(struct comp_target *ct)
+{
+	struct comp_window_direct_wayland *w = (struct comp_window_direct_wayland *)ct;
+
+	if (w->lost && !w->torn_down) {
+		direct_wayland_teardown(w);
+	}
+
+	if (w->torn_down && !direct_wayland_try_reacquire(w)) {
+		return false;
+	}
+
+	return w->base.surface.handle != VK_NULL_HANDLE;
+}
+
+static VkResult
+comp_window_direct_wayland_acquire(struct comp_target *ct, uint32_t *out_index)
+{
+	struct comp_window_direct_wayland *w = (struct comp_window_direct_wayland *)ct;
+
+	VkResult ret = w->swapchain_acquire(ct, out_index);
+	if (ret == VK_ERROR_SURFACE_LOST_KHR) {
+		w->lost = true;
+	}
+	return ret;
+}
+
+static VkResult
+comp_window_direct_wayland_present(struct comp_target *ct,
+                                   VkQueue queue,
+                                   uint32_t index,
+                                   uint64_t timeline_semaphore_value,
+                                   int64_t desired_present_time_ns,
+                                   int64_t present_slop_ns)
+{
+	struct comp_window_direct_wayland *w = (struct comp_window_direct_wayland *)ct;
+
+	VkResult ret = w->swapchain_present(ct, queue, index, timeline_semaphore_value, desired_present_time_ns,
+	                                    present_slop_ns);
+	if (ret == VK_ERROR_SURFACE_LOST_KHR) {
+		w->lost = true;
+	}
+	return ret;
 }
 
 static void
@@ -512,6 +850,13 @@ comp_window_direct_wayland_create(struct comp_compositor *c)
 	w->base.base.init_post_vulkan = comp_window_direct_wayland_init_swapchain;
 	w->base.base.set_title = _update_window_title;
 	w->base.base.c = c;
+
+	// Wrap to notice a lost display and recover from it.
+	w->swapchain_acquire = w->base.base.acquire;
+	w->swapchain_present = w->base.base.present;
+	w->base.base.acquire = comp_window_direct_wayland_acquire;
+	w->base.base.present = comp_window_direct_wayland_present;
+	w->base.base.check_ready = comp_window_direct_wayland_check_ready;
 
 	return &w->base.base;
 }
